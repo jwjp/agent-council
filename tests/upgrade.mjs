@@ -279,10 +279,20 @@ try {
     "upgraded gateway readiness",
   );
   const after = await local("/state");
-  assert.deepEqual(after.settings, { agent_profiles: [], ...before.settings });
+  for (const [key, value] of Object.entries(before.settings)) {
+    assert.deepEqual(after.settings[key], value, `Setting ${key} changed during upgrade`);
+  }
+  assert.deepEqual(after.settings.agent_profiles, before.settings.agent_profiles || []);
+  assert.equal(after.settings.execution_mode, "review");
+  assert.deepEqual(after.settings.workers, []);
   assert.deepEqual(after.messages, before.messages);
   assert.deepEqual(after.usage, before.usage);
-  assert.deepEqual(after.job, before.job);
+  for (const [key, value] of Object.entries(before.job)) {
+    assert.deepEqual(after.job[key], value, `Job ${key} changed during upgrade`);
+  }
+  assert.equal(after.job.evidence_mode, "compact");
+  assert.equal(after.job.fresh_context, false);
+  assert.deepEqual(after.job.files, []);
   assert.equal(after.draft, "Desktop draft 한글");
   assert.ok(after.cursor >= before.cursor);
   assert.deepEqual((await local("/companion")).config, gatewayConfig);
