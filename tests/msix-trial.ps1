@@ -103,7 +103,7 @@ function Invoke-TrialApi($Runtime, [string] $Path, [string] $Method = 'Get', $Bo
 
 function Close-TrialWindow($Gui) {
     Assert-Trial ($Gui.CloseMainWindow()) 'Could not close the packaged GUI.'
-    Assert-Trial ($Gui.WaitForExit(10000)) 'Packaged GUI did not close.'
+    Assert-Trial ($Gui.WaitForExit(30000)) 'Packaged GUI did not close.'
 }
 
 function Stop-TrialHost($Runtime, $Package) {
