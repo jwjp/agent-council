@@ -198,7 +198,7 @@ try {
     $gui = Start-Trial $pkg
     $runtime = Read-Runtime $pkg $data
     $after = Invoke-TrialApi $runtime '/state'
-    Assert-Trial ($after.settings.folder -eq $project -and $after.draft -eq 'MSIX upgrade draft') 'Upgrade did not retain settings/draft.'
+    Assert-Trial ($after.settings.folder -eq $project -and $after.draft -eq 'MSIX upgrade draft') "Upgrade did not retain settings/draft: folder before=$project after=$($after.settings.folder); draft before=MSIX upgrade draft after=$($after.draft)."
     Assert-Trial ($after.messages.Count -eq $before.messages.Count -and $after.job.id -eq $before.job.id) 'Upgrade did not retain history or job state.'
     Write-Host 'PASS idle MSIX version upgrade preserved the project, draft, history and job state'
 
