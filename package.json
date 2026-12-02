@@ -1,11 +1,12 @@
 {
   "name": "agent-council",
   "private": true,
-  "version": "3.2.0-beta.4",
+  "version": "3.2.0-beta.5",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc && vite build",
+    "build:debug": "tauri build --debug --no-bundle --features custom-protocol",
     "tauri": "tauri",
     "test": "vitest run",
     "build:mobile": "tsc && vite build --config vite.mobile.config.ts",

@@ -9,6 +9,7 @@ import {
   rmSync,
   chmodSync,
   statSync,
+  rmdirSync,
 } from "node:fs";
 import { join, resolve, delimiter } from "node:path";
 import { exeSuffix, runtimeRevision } from "../scripts/host-paths.mjs";
@@ -200,6 +201,24 @@ try {
   const preview = await request("/files/read", { target: "main.rs:2" });
   assert.equal(preview.line, 2);
   assert.ok(preview.text.includes("한글 파일 내용"));
+  assert.equal((await fetch(runtime.url + "/v1/files/list")).status, 401);
+  const listing = await request("/files/list?query=main");
+  assert.deepEqual(
+    listing.entries.map((entry) => entry.path),
+    ["main.rs"],
+  );
+  assert.equal(listing.truncated, false);
+  const selectedFingerprint = (await request("/files/fingerprint", { path: "main.rs" })).fingerprint;
+  assert.match(selectedFingerprint, /^sha256:/);
+  await request("/draft", { folder: project, text: "Inspect @{main.rs}", attachments: [{ path: "main.rs", fingerprint: selectedFingerprint }] }, "PUT");
+  assert.deepEqual((await request("/state")).draft_attachments, [{ path: "main.rs", fingerprint: selectedFingerprint }]);
+  await assert.rejects(
+    request("/jobs", {
+      request: "Check @{../outside.txt}",
+      request_id: "unsafe-attachment",
+    }),
+    /Invalid selected project file/,
+  );
   const escapedFile = await fetch(runtime.url + "/v1/files/read", {
     method: "POST",
     headers: {
@@ -219,14 +238,18 @@ try {
   });
   assert.equal(invalid.status, 400);
   const job = await request("/jobs", {
-    request: "Inspect the fixture project.",
+    request: "Inspect @{main.rs} in the fixture project.",
     request_id: "first",
+    attachments: [
+      { path: "main.rs", fingerprint: selectedFingerprint },
+    ],
   });
   const duplicate = await request("/jobs", {
-    request: "Inspect the fixture project.",
+    request: "Inspect @{main.rs} in the fixture project.",
     request_id: "first",
   });
   assert.equal(job.id, duplicate.id);
+  assert.deepEqual(job.files, ["main.rs"]);
   let state;
   for (let i = 0; i < 100; i++) {
     state = await request("/state");
@@ -244,6 +267,48 @@ try {
   assert.equal(state.usage.claude.input_tokens, 33);
   assert.equal(state.usage.codex.input_tokens, 20);
   assert.equal(state.usage.grok.input_tokens, 24);
+  assert.deepEqual(
+    Object.fromEntries(
+      state.job_usage.map((row) => [
+        `${row.agent}:${row.stage}`,
+        row.input_tokens,
+      ]),
+    ),
+    {
+      "claude:work": 11,
+      "codex:review": 10,
+      "grok:review": 12,
+      "claude:discussion": 11,
+      "codex:discussion": 10,
+      "grok:discussion": 12,
+      "claude:report": 11,
+    },
+  );
+  assert.ok(state.job_usage.every((row) => row.prompt_chars > 0));
+  assert.equal(state.job_quality.review_pass, 0);
+  const efficiency = await request(`/jobs/${job.id}/efficiency`);
+  assert.deepEqual(efficiency.job.files, ["main.rs"]);
+  assert.equal(efficiency.usage.length, state.job_usage.length);
+  assert.deepEqual(efficiency.review_process, state.job_quality);
+  const historyBefore = await request("/jobs/efficiency");
+  assert.equal(historyBefore[0].id, job.id);
+  assert.equal(historyBefore[0].assessment, null);
+  assert.equal(historyBefore[0].request_hash.length, 64);
+  await request(`/jobs/${job.id}/assessment`, { result: "pass" }, "PUT");
+  assert.equal((await request("/jobs/efficiency"))[0].assessment.result, "pass");
+  await assert.rejects(request(`/jobs/${job.id}/assessment`, { result: "perfect" }, "PUT"), /Invalid assessment/);
+  writeFileSync(join(project, "main.rs"), "first line\n// 한글 다른 내용\n");
+  await assert.rejects(
+    request("/jobs", {
+      request: "Inspect @{main.rs}",
+      request_id: "stale-attachment",
+      attachments: [
+        { path: "main.rs", fingerprint: selectedFingerprint },
+      ],
+    }),
+    /Selected project file changed/,
+  );
+  writeFileSync(join(project, "main.rs"), "first line\n// 한글 파일 내용\n");
   await request("/jobs", {
     request: "SMOOTH_PROGRESS",
     request_id: "smooth-progress",
@@ -304,12 +369,24 @@ try {
   );
   assert.ok(!state.activity.some((e) => e.stage === "review"));
   const noGitChanges = await request(`/jobs/${state.job.id}/changes`);
-  assert.deepEqual(noGitChanges, { available: true, source: "folder", skipped: 0, files: [] });
+  assert.deepEqual(noGitChanges, {
+    available: true,
+    source: "folder",
+    skipped: 0,
+    files: [],
+  });
   mkdirSync(join(project, "node_modules"));
   const references = join(project, "references");
   mkdirSync(references);
-  await request("/settings", { ...initial.settings, references: [references] }, "PUT");
-  writeFileSync(join(project, "fixture-implementation.txt"), "before this run\n");
+  await request(
+    "/settings",
+    { ...initial.settings, references: [references] },
+    "PUT",
+  );
+  writeFileSync(
+    join(project, "fixture-implementation.txt"),
+    "before this run\n",
+  );
   writeFileSync(join(project, "removed-by-run.txt"), "previous file\n");
   await request("/jobs", {
     request: "IMPLEMENT_REVIEW_FIX CHECK_FOLDER_CHANGES",
@@ -324,14 +401,61 @@ try {
   const folderChangesPath = `/jobs/${state.job.id}/changes`;
   const folderChanges = await request(folderChangesPath);
   assert.equal(folderChanges.source, "folder");
-  assert.deepEqual(folderChanges.files.map(({ path, kind }) => ({ path, kind })), [
-    { path: "created-by-run.txt", kind: "added" },
-    { path: "fixture-implementation.txt", kind: "modified" },
-    { path: "removed-by-run.txt", kind: "deleted" },
-  ]);
+  assert.deepEqual(
+    folderChanges.files.map(({ path, kind }) => ({ path, kind })),
+    [
+      { path: "created-by-run.txt", kind: "added" },
+      { path: "fixture-implementation.txt", kind: "modified" },
+      { path: "removed-by-run.txt", kind: "deleted" },
+    ],
+  );
   assert.match(folderChanges.files[1].patch, /^\+corrected$/m);
   assert.ok(!existsSync(join(project, ".git")));
-  for (const file of ["created-by-run.txt", ".env", "auth.json", "node_modules/generated.js", "references/notes.md"]) {
+  writeFileSync(join(project, "evidence-target.txt"), "old line\n");
+  const evidenceJob = await request("/jobs", { request: "EVIDENCE_RANGE", request_id: "evidence-range" });
+  for (let i = 0; i < 100; i++) {
+    state = await request("/state");
+    if (state.job?.id === evidenceJob.id && state.job.status !== "running") break;
+    await pause(100);
+  }
+  assert.equal(state.job.status, "done");
+  assert.ok(state.messages.some((message) => message.stage === "review" && message.text.includes("Checked evidence-target.txt:2")));
+  assert.ok(state.activity.some((event) => event.kind === "evidence_request"));
+  assert.ok(state.job_usage.some((row) => row.agent === "codex" && row.stage === "review" && row.input_tokens >= 20));
+  rmSync(join(project, "evidence-target.txt"));
+  const measurementBaseline = "before\n".repeat(250);
+  const measured = [];
+  for (const mode of ["repeat", "compact"]) {
+    writeFileSync(join(project, "measure.txt"), measurementBaseline);
+    const accepted = await request("/jobs", { request: "MEASURE_EVIDENCE", request_id: `measure-${mode}`, evidence_mode: mode, fresh_context: true });
+    for (let i = 0; i < 100; i++) {
+      state = await request("/state");
+      if (state.job?.id === accepted.id && state.job.status !== "running") break;
+      await pause(100);
+    }
+    assert.equal(state.job.status, "done");
+    const details = await request(`/jobs/${accepted.id}/efficiency`);
+    assert.equal(details.job.evidence_mode, mode);
+    assert.equal(details.job.fresh_context, true);
+    assert.equal(details.job.baseline_skipped, 0);
+    assert.match(details.job.baseline_hash, /^[a-f0-9]{64}$/);
+    measured.push(details);
+  }
+  assert.equal(measured[0].job.baseline_hash, measured[1].job.baseline_hash);
+  assert.equal(measured[0].job.setup_hash, measured[1].job.setup_hash);
+  const discussionChars = (entry) => entry.usage.filter((row) => row.stage === "discussion").reduce((sum, row) => sum + row.prompt_chars, 0);
+  assert.ok(discussionChars(measured[0]) > discussionChars(measured[1]) + 1000);
+  const measuredList = await request("/jobs/efficiency");
+  assert.deepEqual(measuredList.slice(0, 2).map((entry) => entry.evidence_mode), ["compact", "repeat"]);
+  assert.equal(measuredList[0].baseline_hash, measuredList[1].baseline_hash);
+  rmSync(join(project, "measure.txt"));
+  for (const file of [
+    "created-by-run.txt",
+    ".env",
+    "auth.json",
+    "node_modules/generated.js",
+    "references/notes.md",
+  ]) {
     rmSync(join(project, file));
   }
   await request("/settings", initial.settings, "PUT");
@@ -341,12 +465,27 @@ try {
   };
   git("init", "-q");
   writeFileSync(join(project, ".gitignore"), "*.log\n");
-  writeFileSync(join(project, "fixture-implementation.txt"), "staged baseline\n");
+  writeFileSync(
+    join(project, "fixture-implementation.txt"),
+    "staged baseline\n",
+  );
   writeFileSync(join(project, "untouched-dirty.txt"), "staged other file\n");
   writeFileSync(join(project, "removed-by-run.txt"), "previous file\n");
-  git("add", "--", "fixture-implementation.txt", "untouched-dirty.txt", "removed-by-run.txt");
-  writeFileSync(join(project, "fixture-implementation.txt"), "before this run\n");
-  writeFileSync(join(project, "untouched-dirty.txt"), "pre-existing dirty change\n");
+  git(
+    "add",
+    "--",
+    "fixture-implementation.txt",
+    "untouched-dirty.txt",
+    "removed-by-run.txt",
+  );
+  writeFileSync(
+    join(project, "fixture-implementation.txt"),
+    "before this run\n",
+  );
+  writeFileSync(
+    join(project, "untouched-dirty.txt"),
+    "pre-existing dirty change\n",
+  );
   const indexBefore = readFileSync(join(project, ".git", "index"));
   await request("/jobs", {
     request: "IMPLEMENT_REVIEW_FIX FAIL_GROK_REVIEW CHECK_FILE_CHANGES",
@@ -360,18 +499,23 @@ try {
   assert.equal(state.job.status, "done");
   const changesPath = `/jobs/${state.job.id}/changes`;
   assert.ok(
-    turnMessages(state).find((m) => m.stage === "report").text.startsWith(
-      "**Lead** 1/1 responded · **Individual review** 1/2 responded\n\n",
-    ),
+    turnMessages(state)
+      .find((m) => m.stage === "report")
+      .text.startsWith(
+        "**Lead** 1/1 responded · **Individual review** 1/2 responded\n\n",
+      ),
   );
   const recordedChanges = await request(changesPath);
   assert.equal(recordedChanges.available, true);
   assert.equal(recordedChanges.source, "git");
-  assert.deepEqual(recordedChanges.files.map(({ path, kind }) => ({ path, kind })), [
-    { path: "created-by-run.txt", kind: "added" },
-    { path: "fixture-implementation.txt", kind: "modified" },
-    { path: "removed-by-run.txt", kind: "deleted" },
-  ]);
+  assert.deepEqual(
+    recordedChanges.files.map(({ path, kind }) => ({ path, kind })),
+    [
+      { path: "created-by-run.txt", kind: "added" },
+      { path: "fixture-implementation.txt", kind: "modified" },
+      { path: "removed-by-run.txt", kind: "deleted" },
+    ],
+  );
   assert.match(recordedChanges.files[0].patch, /^\+new file$/m);
   assert.match(recordedChanges.files[1].patch, /^-before this run$/m);
   assert.match(recordedChanges.files[1].patch, /^\+corrected$/m);
@@ -391,6 +535,162 @@ try {
     ),
     "Failed reviewers must not be retried in later stages",
   );
+  const delegationSettings = {
+    ...initial.settings,
+    execution_mode: "delegate",
+    coder: "claude",
+    workers: ["grok", "codex"],
+    reviewers: ["agent"],
+    permissions: "coder",
+  };
+  await request("/settings", delegationSettings, "PUT");
+  async function delegatedRun(requestText) {
+    await request("/jobs", { request: requestText, request_id: requestText });
+    for (let i = 0; i < 200; i++) {
+      state = await request("/state");
+      if (state.job.status !== "running") break;
+      await pause(50);
+    }
+    return state;
+  }
+  writeFileSync(join(project, "README.md"), "Original README\n");
+  await delegatedRun("DELEGATE_SUCCESS");
+  assert.equal(state.job.status, "done");
+  assert.match(
+    readFileSync(join(project, "README.md"), "utf8"),
+    /Updated by Grok/,
+  );
+  assert.match(
+    readFileSync(join(project, "WORKER_TEST.md"), "utf8"),
+    /Verified by Codex/,
+  );
+  assert.ok(
+    state.activity.some(
+      (e) => e.kind === "delegation_plan" && e.data.tasks.length === 2,
+    ),
+  );
+  const dispatched = state.activity.filter(
+    (e) => e.kind === "phase" && e.text === "Working" && e.stage.startsWith("delegate:"),
+  );
+  assert.deepEqual(
+    dispatched.map((e) => [e.agent]),
+    [["grok"], ["codex"]],
+  );
+  assert.deepEqual(
+    state.activity
+      .filter((e) => e.kind === "workflow" && e.stage === "review")
+      .map((e) => e.data.participants),
+    [["agent"]],
+  );
+  assert.ok(state.job_usage.some((row) => row.stage === "plan"));
+  assert.ok(state.job_usage.some((row) => row.stage === "integration"));
+  const delegatedJob = state.job.id;
+  rmSync(join(project, "WORKER_TEST.md"));
+  const originalReadme = readFileSync(join(project, "README.md"), "utf8");
+  for (const name of [
+    "DELEGATE_ANSWER",
+    "DELEGATE_QUESTION",
+    "DELEGATE_INVALID",
+    "DELEGATE_UNKNOWN",
+    "DELEGATE_FAIL",
+    "DELEGATE_BLOCKED",
+    "DELEGATE_DIRECT",
+  ]) {
+    await delegatedRun(name);
+    assert.equal(
+      state.job.status,
+      [
+        "DELEGATE_INVALID",
+        "DELEGATE_UNKNOWN",
+        "DELEGATE_FAIL",
+        "DELEGATE_BLOCKED",
+      ].includes(name)
+        ? "failed"
+        : "done",
+      name,
+    );
+    assert.equal(
+      readFileSync(join(project, "README.md"), "utf8"),
+      originalReadme,
+    );
+    assert.ok(
+      !existsSync(join(project, "WORKER_TEST.md")),
+      "Downstream worker must not run on failure or non-delegate plans",
+    );
+    if (name === "DELEGATE_QUESTION")
+      assert.ok(!state.activity.some((e) => e.stage === "review"));
+    if (name === "DELEGATE_DIRECT")
+      assert.ok(existsSync(join(project, "DIRECT.md")));
+  }
+  writeFileSync(join(project, "fixture-gate-path.txt"), project);
+  await request("/jobs", {
+    request: "DELEGATE_CANCEL",
+    request_id: "delegation-cancel",
+  });
+  for (
+    let i = 0;
+    i < 100 && !existsSync(join(project, "delegation-started.txt"));
+    i++
+  )
+    await pause(50);
+  assert.ok(existsSync(join(project, "delegation-started.txt")));
+  await request(`/jobs/${(await request("/state")).job.id}/cancel`, {});
+  for (let i = 0; i < 100; i++) {
+    state = await request("/state");
+    if (state.job.status !== "running") break;
+    await pause(50);
+  }
+  assert.equal(state.job.status, "cancelled");
+  assert.ok(!state.activity.some((e) => e.stage === "delegate:2"));
+  assert.ok(
+    (await request(`/jobs/${delegatedJob}/efficiency`)).usage.some(
+      (row) => row.stage === "integration",
+    ),
+  );
+  console.log(
+    "PASS delegation planning, sequential workers, independent review, direct/answer/question, invalid plans, failed worker stop and cancellation",
+  );
+  // Gates are outside the disposable copies: they prove overlap without changing task files.
+  for (const scenario of ["SUCCESS", "CONFLICT", "FAIL", "CANCEL"]) {
+    for (const file of ["PARALLEL_B.md", "PARALLEL_C.md", "parallel-A-started.txt", "parallel-B-started.txt", "release-parallel.txt", "parallel-B-finished.txt"]) {
+      rmSync(join(project, file), { force: true });
+    }
+    writeFileSync(join(project, "PARALLEL_A.md"), "Uncommitted baseline\r\n");
+    const index = readFileSync(join(project, ".git/index"));
+    await request("/jobs", { request: `DELEGATE_PARALLEL_${scenario}`, request_id: `parallel-${scenario}` });
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(join(project, "parallel-A-started.txt")) && existsSync(join(project, "parallel-B-started.txt"))) break;
+      await pause(50);
+    }
+    assert.ok(existsSync(join(project, "parallel-A-started.txt")), scenario);
+    assert.ok(existsSync(join(project, "parallel-B-started.txt")), "Independent B starts before A is released");
+    assert.notEqual(readFileSync(join(project, "parallel-A-started.txt"), "utf8"), readFileSync(join(project, "parallel-B-started.txt"), "utf8"));
+    assert.equal(readFileSync(join(project, "PARALLEL_A.md"), "utf8"), "Uncommitted baseline\r\n");
+    assert.ok(!existsSync(join(project, "PARALLEL_B.md")));
+    assert.ok(!existsSync(join(project, "PARALLEL_C.md")), "Dependent C cannot run early");
+    if (scenario === "CONFLICT") writeFileSync(join(project, "PARALLEL_A.md"), "User edited during work\r\n");
+    if (scenario === "CANCEL") await request(`/jobs/${(await request("/state")).job.id}/cancel`, {});
+    else writeFileSync(join(project, "release-parallel.txt"), "continue");
+    for (let i = 0; i < 200; i++) {
+      state = await request("/state");
+      if (state.job.status !== "running") break;
+      await pause(50);
+    }
+    assert.equal(state.job.status, scenario === "SUCCESS" ? "done" : scenario === "CANCEL" ? "cancelled" : "failed", JSON.stringify(state.activity.filter((e) => e.kind === "error")));
+    assert.deepEqual(readFileSync(join(project, ".git/index")), index, "Delegation must not modify the Git index");
+    if (scenario === "SUCCESS") {
+      assert.equal(readFileSync(join(project, "PARALLEL_A.md"), "utf8"), "Worker A\r\n");
+      assert.equal(readFileSync(join(project, "PARALLEL_B.md"), "utf8"), "Worker B\r\n");
+      assert.ok(existsSync(join(project, "PARALLEL_C.md")));
+      assert.deepEqual(state.activity.filter((e) => e.kind === "task_merge").map((e) => e.data.task), [1, 2, 3]);
+    } else {
+      assert.equal(readFileSync(join(project, "PARALLEL_A.md"), "utf8"), scenario === "CONFLICT" ? "User edited during work\r\n" : "Uncommitted baseline\r\n");
+      assert.ok(!existsSync(join(project, "PARALLEL_B.md")));
+      assert.ok(!state.activity.some((e) => e.stage === "delegate:3"));
+      if (scenario === "CONFLICT") assert.ok(state.activity.some((e) => e.kind === "error" && e.text.includes("Merge conflict")));
+    }
+  }
+  console.log("PASS separate-copy parallel overlap, dependency barrier, stable merges, dirty Git index, conflict preservation, peer failure and parallel cancellation");
   for (const coder of ["agy", "gemini", "agent"]) {
     await request(
       "/settings",
@@ -439,8 +739,14 @@ try {
   assert.ok(onlyEvents.some((e) => e.stage === "review"));
   assert.ok(!onlyEvents.some((e) => ["work", "refinement"].includes(e.stage)));
   const shortReport = turnMessages(state).find((m) => m.stage === "report");
-  assert.equal(shortReport.report_summary, "The status changed to ready.\n\n**Lead** None · **Individual review** 1/1 responded");
-  assert.equal(shortReport.text, `${shortReport.report_summary}\n\n**Verification:** The reviewer checked the file.`);
+  assert.equal(
+    shortReport.report_summary,
+    "The status changed to ready.\n\n**Lead** None · **Individual review** 1/1 responded",
+  );
+  assert.equal(
+    shortReport.text,
+    `${shortReport.report_summary}\n\n**Verification:** The reviewer checked the file.`,
+  );
   const profileDir = join(root, ".claude-jw");
   mkdirSync(profileDir);
   mkdirSync(join(root, ".claude"));
@@ -487,7 +793,11 @@ try {
     const report = turnMessages(state).find(
       (m) => m.role === "council" && m.stage === "report",
     );
-    assert.ok(report.text.startsWith("**담당** 1/1명 응답 · **개별 검수** 1/1명 응답\n\n"));
+    assert.ok(
+      report.text.startsWith(
+        "**담당** 1/1명 응답 · **개별 검수** 1/1명 응답\n\n",
+      ),
+    );
     assert.ok(
       state.activity.some(
         (e) =>
@@ -679,6 +989,40 @@ try {
     assert.equal(alive, false, "Cancelled subprocess tree is still alive");
   }
   await request("/draft", { folder: project, text: "Saved draft 한글" }, "PUT");
+  const missingProject = join(root, "removed-project");
+  mkdirSync(missingProject);
+  await request(
+    "/settings",
+    { ...state.settings, folder: missingProject },
+    "PUT",
+  );
+  await request(
+    "/draft",
+    { folder: missingProject, text: "Before folder removal" },
+    "PUT",
+  );
+  rmdirSync(missingProject);
+  await request(
+    "/draft",
+    { folder: missingProject, text: "Retained draft after removal 한글" },
+    "PUT",
+  );
+  const missingState = await request("/state");
+  assert.equal(missingState.project_available, false);
+  assert.equal(missingState.draft, "Retained draft after removal 한글");
+  await request("/settings", { ...state.settings, folder: project }, "PUT");
+  assert.equal((await request("/state")).draft, "Saved draft 한글");
+  mkdirSync(missingProject);
+  await request(
+    "/settings",
+    { ...state.settings, folder: missingProject },
+    "PUT",
+  );
+  assert.equal((await request("/state")).draft, missingState.draft);
+  await request("/settings", { ...state.settings, folder: project }, "PUT");
+  console.log(
+    "PASS draft retention after project removal and switching to an existing project",
+  );
   const cursor = (await request("/state")).cursor;
   daemon.kill();
   await new Promise((r) => daemon.once("exit", r));
@@ -688,7 +1032,13 @@ try {
   state = await request("/state");
   assert.deepEqual(await request(changesPath), recordedChanges);
   assert.deepEqual(await request(folderChangesPath), folderChanges);
-  assert.ok(state.messages.some((m) => m.report_summary === shortReport.report_summary && m.text === shortReport.text));
+  assert.ok(
+    state.messages.some(
+      (m) =>
+        m.report_summary === shortReport.report_summary &&
+        m.text === shortReport.text,
+    ),
+  );
   assert.equal(state.draft, "Saved draft 한글");
   assert.deepEqual(
     await request("/claude/accounts/prepare", prepareBody),

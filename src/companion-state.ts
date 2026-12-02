@@ -11,7 +11,7 @@ export function compactActivity(input: Activity[]): Activity[] {
   return unique
     .reverse()
     .filter((e) => {
-      if (["workflow", "phase"].includes(e.kind)) {
+      if (["workflow", "delegation_plan", "task_merge", "phase"].includes(e.kind)) {
         const key = [e.job, e.agent, e.stage, e.kind].join(":");
         if (milestones.has(key)) return false;
         milestones.add(key);

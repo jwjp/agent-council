@@ -9,6 +9,7 @@ import {
   WifiOff,
   ChevronDown,
   FileText,
+  Folder,
   RefreshCw,
   X,
   Unplug,
@@ -31,6 +32,7 @@ import {
 import "./companion.css";
 import { CompanionDraft, draftFits, tabStorage } from "./companion-draft";
 import { usePhoneViewport } from "./companion-viewport";
+import { FileChips, ProjectFiles, mentionAt, insertMention, removeSelectedFile, type ProjectEntry, type Listing } from "./project-files";
 
 interface Session {
   id: string;
@@ -38,6 +40,8 @@ interface Session {
   folder: string;
   coder: string | null;
   reviewers: string[];
+  workers?: string[];
+  execution_mode?: "review" | "delegate";
   allow_work: boolean;
   protocol: string;
 }
@@ -45,6 +49,7 @@ interface PhoneState extends Snapshot {
   device: Session;
   can_cancel: boolean;
 }
+const loadFiles = (path: string, query: string) => call<Listing>("/files/list", { path, query });
 import {
   ApiError,
   call,
@@ -86,7 +91,11 @@ function CompanionApp() {
     [tick, setTick] = useState(0);
   const [view, setView] = useState("council"),
     [details, setDetails] = useState(false),
-    [usage, setUsage] = useState(false);
+    [usage, setUsage] = useState(false),
+    [filesOpen, setFilesOpen] = useState(false),
+    [mention, setMention] = useState<{ start: number; query: string } | null>(null),
+    [mentionFiles, setMentionFiles] = useState<ProjectEntry[]>([]),
+    [mentionIndex, setMentionIndex] = useState(0);
   const [preview, setPreview] = useState<{
     name: string;
     text: string;
@@ -191,11 +200,12 @@ function CompanionApp() {
       if (queued?.model === model && queued.revision === revision)
         return queued.promise;
       showDraft(true);
+      const attachments = model.selectedAttachments(value);
       const write = draftWrite.current
         .catch(() => {})
         .then(async () => {
           if (draft.current !== model) return;
-          await call<void>("/draft", { text: value }, "PUT");
+          await call<void>("/draft", { text: value, attachments }, "PUT");
           if (draft.current === model) {
             model.saved(revision);
             showDraft();
@@ -250,7 +260,7 @@ function CompanionApp() {
     setSession(state.device);
     currentJob.current = state.job?.id;
     cursor.current = Math.max(cursor.current, state.cursor);
-    model.snapshot(state.draft, state.job?.request_id, revision);
+    model.snapshot(state.draft, state.job?.request_id, revision, state.draft_attachments || []);
     showDraft();
     setOnline(true);
     setError("");
@@ -347,7 +357,7 @@ function CompanionApp() {
           await events(cursor.current, controller.signal, (event) => {
             if (event.id > cursor.current) {
               cursor.current = event.id;
-              if (["note", "phase", "tool", "workflow"].includes(event.kind)) {
+              if (["note", "phase", "tool", "workflow", "delegation_plan"].includes(event.kind)) {
                 setSnapshot((previous) =>
                   previous && previous.job?.id === event.job
                     ? {
@@ -362,7 +372,7 @@ function CompanionApp() {
               }
               if (
                 ((event.job && event.job !== currentJob.current) ||
-                  !["note", "phase", "tool", "workflow"].includes(
+                  !["note", "phase", "tool", "workflow", "delegation_plan"].includes(
                     event.kind,
                   )) &&
                 !refreshTimer
@@ -463,6 +473,48 @@ function CompanionApp() {
       400,
     );
   };
+  useEffect(() => {
+    if (!mention || phase !== "ready" || !online) { setMentionFiles([]); return; }
+    let live = true;
+    setMentionFiles([]);
+    const timer = setTimeout(() => {
+      void loadFiles("", mention.query).then((value) => { if (live) setMentionFiles(value.entries.slice(0, 20)); }).catch(() => { if (live) setMentionFiles([]); });
+    }, 120);
+    return () => { live = false; clearTimeout(timer); };
+  }, [mention?.start, mention?.query, phase, online, session?.folder]);
+  const chooseMention = async (entry: ProjectEntry) => {
+    if (!mention) return;
+    const model = draft.current;
+    const end = composer.current?.selectionStart ?? text.length;
+    const result = entry.directory
+      ? { text: text.slice(0, mention.start) + `@${entry.path}/` + text.slice(end), caret: mention.start + entry.path.length + 2 }
+      : insertMention(text, mention.start, end, entry.path);
+    if (!entry.directory) {
+      try {
+        const { fingerprint } = await call<{ fingerprint: string }>("/files/fingerprint", { path: entry.path });
+        if (draft.current !== model || model?.text !== text) return;
+        model.setAttachment(entry.path, fingerprint);
+      } catch (cause) { handleError(cause); return; }
+    }
+    save(result.text);
+    setMention(entry.directory ? mentionAt(result.text, result.caret) : null);
+    requestAnimationFrame(() => { composer.current?.focus(); composer.current?.setSelectionRange(result.caret, result.caret); });
+  };
+  const addFile = async (entry: ProjectEntry) => {
+    const model = draft.current;
+    const start = composer.current?.selectionStart ?? text.length;
+    const end = composer.current?.selectionEnd ?? start;
+    const prefix = start && !/\s/.test(text[start - 1]) ? " " : "";
+    const addition = `${prefix}@{${entry.path}} `;
+    try {
+      const { fingerprint } = await call<{ fingerprint: string }>("/files/fingerprint", { path: entry.path });
+      if (draft.current !== model || model?.text !== text) return;
+      model.setAttachment(entry.path, fingerprint);
+    } catch (cause) { handleError(cause); return; }
+    save(text.slice(0, start) + addition + text.slice(end));
+    setFilesOpen(false);
+    requestAnimationFrame(() => { composer.current?.focus(); composer.current?.setSelectionRange(start + addition.length, start + addition.length); });
+  };
   const send = async () => {
     const model = draft.current;
     if (
@@ -516,7 +568,7 @@ function CompanionApp() {
     [handleError],
   );
   useEffect(() => {
-    if (!preview && !usage && !installHelp) return;
+    if (!preview && !usage && !installHelp && !filesOpen) return;
     const previous = document.activeElement as HTMLElement | null;
     const sheets = document.querySelectorAll<HTMLElement>(".phone-sheet"),
       sheet = sheets[sheets.length - 1];
@@ -532,6 +584,7 @@ function CompanionApp() {
         e.preventDefault();
         if (preview) setPreview(null);
         else if (usage) setUsage(false);
+        else if (filesOpen) setFilesOpen(false);
         else setInstallHelp(false);
       }
       if (e.key === "Tab") {
@@ -552,12 +605,12 @@ function CompanionApp() {
       document.removeEventListener("keydown", key);
       previous?.focus();
     };
-  }, [!!preview, usage, installHelp]);
+  }, [!!preview, usage, installHelp, filesOpen]);
   const markdown = (content: string) => (
     <MarkdownContent text={content} onFile={openFile} onWeb={openLink} />
   );
   const running = snapshot?.job?.status === "running";
-  const participants = [session?.coder, ...(session?.reviewers || [])].filter(
+  const participants = [session?.coder, ...(session?.execution_mode === "delegate" ? session.workers || [] : []), ...(session?.reviewers || [])].filter(
     (a): a is string => !!a,
   );
   const progress = snapshot?.job
@@ -790,6 +843,7 @@ function CompanionApp() {
               </span>
               <strong>{session?.folder.split(/[\\/]/).at(-1)}</strong>
             </div>
+            <button type="button" className="phone-files-button" aria-label={t("Browse project files", "프로젝트 파일 보기")} onClick={() => { setMention(null); setFilesOpen(true); }}><Folder size={15} /></button>
             <span className={online ? "connection on" : "connection"}>
               {online ? <Wifi size={14} /> : <WifiOff size={14} />}{" "}
               {online
@@ -922,6 +976,7 @@ function CompanionApp() {
               job={snapshot.job}
               events={snapshot.activity}
               settings={snapshot.settings}
+              labels={snapshot.agent_labels}
               t={t}
             />
           )}
@@ -979,6 +1034,10 @@ function CompanionApp() {
                 void send();
               }}
             >
+              <FileChips text={text} ko={ko} onRemove={(path) => save(removeSelectedFile(text, path))} />
+              {mention && <div className="phone-mention-menu" role="listbox" aria-label={t("Project files", "프로젝트 파일")}>
+                {mentionFiles.length ? mentionFiles.map((entry, index) => <button key={entry.path} type="button" role="option" aria-selected={index === mentionIndex} onPointerDown={(event) => event.preventDefault()} onClick={() => chooseMention(entry)}>{entry.directory ? "▸" : "@"} {entry.path}</button>) : <p>{t("No matching project files", "일치하는 프로젝트 파일이 없습니다")}</p>}
+              </div>}
               <textarea
                 ref={composer}
                 aria-label="Message to your team"
@@ -988,19 +1047,26 @@ function CompanionApp() {
                 )}
                 value={text}
                 rows={2}
-                onChange={(e) => save(e.target.value)}
+                onChange={(e) => { save(e.target.value); setMention(mentionAt(e.target.value, e.target.selectionStart)); setMentionIndex(0); }}
                 onCompositionStart={() => {
                   composing.current = true;
                 }}
                 onCompositionEnd={(e) => {
                   composing.current = false;
                   save(e.currentTarget.value);
+                  setMention(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart));
                 }}
                 onBlur={(e) => {
                   composing.current = false;
                   save(e.currentTarget.value);
                 }}
                 onKeyDown={(e) => {
+                  if (mention && !composing.current && !e.nativeEvent.isComposing) {
+                    if (e.key === "Escape") { e.preventDefault(); setMention(null); return; }
+                    if (e.key === "ArrowDown" && mentionFiles.length) { e.preventDefault(); setMentionIndex((value) => (value + 1) % mentionFiles.length); return; }
+                    if (e.key === "ArrowUp" && mentionFiles.length) { e.preventDefault(); setMentionIndex((value) => (value - 1 + mentionFiles.length) % mentionFiles.length); return; }
+                    if (e.key === "Enter" && !e.shiftKey && mentionFiles.length) { e.preventDefault(); chooseMention(mentionFiles[mentionIndex]); return; }
+                  }
                   if (
                     e.key === "Enter" &&
                     !e.shiftKey &&
@@ -1013,7 +1079,7 @@ function CompanionApp() {
                   }
                 }}
               />
-              <div>
+              <div className="phone-composer-tools">
                 <span>
                   <ShieldCheck size={12} />
                   {t("Host permissions", "PC의 실행 권한 적용")}
@@ -1286,6 +1352,13 @@ function CompanionApp() {
                 {t("QR generator license", "QR 생성기 라이선스")}
               </a>
             )}
+          </section>
+        </div>
+      )}
+      {filesOpen && session && (
+        <div className="phone-backdrop" onClick={() => setFilesOpen(false)}>
+          <section className="phone-sheet project-sheet" role="dialog" aria-modal="true" aria-label={t("Project files", "프로젝트 파일")} onClick={(event) => event.stopPropagation()}>
+            <ProjectFiles folder={session.folder} ko={ko} onClose={() => setFilesOpen(false)} onSelect={addFile} canSelect={session.allow_work} load={loadFiles} onOpen={(path) => { setFilesOpen(false); void openFile(path); }} />
           </section>
         </div>
       )}

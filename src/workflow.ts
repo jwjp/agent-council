@@ -14,6 +14,12 @@ export function workflowProgress(
   settings: Pick<Settings, "coder" | "reviewers">,
 ) {
   const current = events.filter((e) => e.job === job.id);
+  const plan = current.find((e) => e.kind === "delegation_plan")?.data as
+    { tasks?: unknown[]; action?: string } | undefined;
+  const assignments = (plan?.tasks || []).map((_, i) => `delegate:${i + 1}`);
+  const parallel = current.some((e) => e.kind === "workflow" && e.stage === "delegation");
+  const taskSteps = parallel ? ["delegation"] : assignments;
+  const runOrder = ["plan", ...taskSteps, "integration", ...order];
   const flow = current.filter((e) => e.kind === "workflow").at(-1);
   const stage =
     flow?.stage ||
@@ -38,17 +44,24 @@ export function workflowProgress(
       .filter((e) => e.kind === "phase" && e.stage === stage)
       .map((e) => [e.agent, e.text]),
   );
-  const completed = members.filter((a) =>
+  const taskPhases = assignments.map((s) => current.filter((e) => e.kind === "phase" && e.stage === s).at(-1)?.text);
+  const completed = stage === "delegation" ? taskPhases.filter((s) => ["Done", "Failed", "Not applied"].includes(s || "")).length : members.filter((a) =>
     ["Done", "Failed"].includes(latest.get(a) || ""),
   ).length;
-  const failed = members.filter((a) => latest.get(a) === "Failed").length;
+  const failed = stage === "delegation" ? taskPhases.filter((s) => s === "Failed").length : members.filter((a) => latest.get(a) === "Failed").length;
   const observed = new Set(
     current
       .filter((e) => ["workflow", "phase"].includes(e.kind))
       .map((e) => e.stage),
   );
   const planned = new Set([
-    ...(settings.coder ? ["work"] : []),
+    ...taskSteps,
+    ...(assignments.length ? ["integration"] : []),
+    ...(settings.coder &&
+    !assignments.length &&
+    !["answer", "question"].includes(plan?.action || "")
+      ? ["work"]
+      : []),
     ...(settings.reviewers.length
       ? [
           "review",
@@ -62,11 +75,11 @@ export function workflowProgress(
   ]);
   const steps =
     stage === "question"
-      ? ["work", "question"]
-      : order.filter(
+      ? [observed.has("plan") ? "plan" : "work", "question"]
+      : runOrder.filter(
           (s) =>
             planned.has(s) &&
-            (observed.has(s) || order.indexOf(s) >= order.indexOf(stage)),
+            (observed.has(s) || runOrder.indexOf(s) >= runOrder.indexOf(stage)),
         );
   return {
     stage,

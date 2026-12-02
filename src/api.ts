@@ -91,7 +91,7 @@ export async function api<T>(
     throw Error(data.error || `Request failed (${response.status})`);
   return data as T;
 }
-export function persistDraft(folder: string, text: string) {
+export function persistDraft(folder: string, text: string, attachments: { path: string; fingerprint: string }[] = []) {
   if (!runtime || !folder) return Promise.resolve();
   return fetch(runtime.url + "/v1/draft", {
     method: "PUT",
@@ -99,10 +99,13 @@ export function persistDraft(folder: string, text: string) {
       Authorization: "Bearer " + runtime.token,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ folder, text }),
+    body: JSON.stringify({ folder, text, attachments }),
     keepalive: true,
-  }).then((response) => {
-    if (!response.ok) throw Error("Could not save the draft.");
+  }).then(async (response) => {
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw Error(detail?.error || "Could not save the draft.");
+    }
   });
 }
 export function parseFrames(buffer: string): {

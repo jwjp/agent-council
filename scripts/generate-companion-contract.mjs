@@ -65,7 +65,7 @@ const paths = {
     get: {
       operationId: "companionSession",
       description:
-        "Sanitized device/project/team/access/expiry and protocol=companion-v1.",
+        "Sanitized device/project/team/access/expiry and protocol=companion-v1. Team includes execution_mode and workers frozen at pairing; configuration paths are omitted.",
       responses,
     },
   },
@@ -73,7 +73,7 @@ const paths = {
     get: {
       operationId: "companionState",
       description:
-        "Snapshot of the approved project, private device draft, sanitized account quotas, can_cancel for own jobs and current permission ceiling. Does not change host selection.",
+        "Snapshot of the approved project, private device draft, sanitized account quotas, can_cancel for own jobs and current permission ceiling. Includes persisted delegation_plan and per-task phases when the paired team uses delegation. Does not change host selection.",
       responses,
     },
   },
@@ -84,6 +84,7 @@ const paths = {
       requestBody: body(
         object({
           text: { ...string, description: "At most 64,000 UTF-8 bytes" },
+          attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: string }) },
         }),
       ),
       responses,
@@ -99,6 +100,7 @@ const paths = {
         object({
           request: { ...string, minLength: 1 },
           request_id: { ...string, minLength: 1, maxLength: 64 },
+          attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: { type: ["string", "null"] } }) },
         }),
       ),
       responses,
@@ -147,6 +149,18 @@ const paths = {
       requestBody: body(object({ target: string })),
       responses,
     },
+  },
+  "/files/list": {
+    post: {
+      ...mutating,
+      operationId: "listCompanionProjectFiles",
+      description: "Bounded browsing or recursive search within the approved project. Omits hidden, generated, private and symbolic-link paths. Files include a send-time fingerprint.",
+      requestBody: body(object({ path: string, query: string })),
+      responses,
+    },
+  },
+  "/files/fingerprint": {
+    post: { ...mutating, operationId: "fingerprintCompanionProjectFile", description: "Return a host-computed content fingerprint for a selected file in the approved project, or a metadata fingerprint above 16 MiB.", requestBody: body(object({ path: string })), responses },
   },
   "/usage/refresh": {
     post: {

@@ -1,5 +1,37 @@
 # v3 migration verification
 
+## Parallel delegation — 2026-12-02, isolated fixtures
+
+- Runtime revision 19 runs at most two independent adjacent tasks in bounded copies, applies successful waves in plan order, and serializes overlapping paths, repeated workers and explicit dependencies. Fixtures prove distinct CWDs and simultaneous start, no original changes before application, dirty Git-index preservation, CRLF/binary/add/delete handling, dependency barriers, original edit conflicts, worker failure and parallel cancellation. Unit checks cover unsafe dependencies, assignment violations, retained proposals, snapshot/restart events and an open Windows writer preventing replacement.
+- Passed 28 frontend tests/build, 48 Rust tests, 36 desktop Edge UI checks, isolated runtime and companion suites for the headless host and embedded debug GUI executable, and the targeted embedded phone delegation check. Inspected `.runtime-test/ui-delegation-parallel.png` and `.runtime-test/phone-delegation-parallel.png`: two workers running, a third waiting, accurate 0/3 counter, reload recovery and bounded phone layout. The final EXE rebuilt after writer-lock refinement passed the full runtime/companion API suites and native bootstrap without Vite. Formatting, dependency boundaries and diff checks passed.
+- Initial parallel frontend/Rust build attempts raced embedded asset generation; dependency-ordered retry passed. The first runtime test exposed missing `task_merge` events in compact snapshots; persistence/client compaction was corrected and the test passed. These are fixture and browser/native-bootstrap results, without live account, physical-device, native visual inspection, signing or release evidence. Full access is not a sandbox; Unix advisory locks do not lock uncooperative editors. Retained failure copies are for manual recovery/cleanup. Grok timeout/tool-event behavior is unchanged.
+
+
+
+## Removed-project draft recovery — 2026-11-26
+
+The selected replacement directory existed. Folder selection was blocked by saving the previous draft: `/v1/draft` canonicalized an already removed project path before the settings mutation could run. Drafts are app-database entries, so missing paths now retain their normalized absolute identity. Snapshot `project_available` lets the desktop explain the state and prevent new work until a valid directory is selected.
+
+Passed 26 frontend tests/build, 43 Rust tests, 34 Edge UI checks and isolated runtime/companion API suites. The UI regression saved and updated a Korean draft after removing an owned fixture directory, reloaded, selected an existing replacement through the browser folder-prompt path, and recovered the original draft after recreating its directory. Inspected `.runtime-test/ui-missing-project.png` and `.runtime-test/ui-project-recovered.png`. This is browser UI evidence, not a native folder-dialog interaction.
+
+Because the user's old default debug EXE was running, built the standalone GUI with `CARGO_TARGET_DIR=.runtime-test/claude-accounts-build` and `npm run build:debug`. The exact `.runtime-test/claude-accounts-build/debug/AgentCouncil.exe` passed `node tests/debug-launch.mjs .runtime-test/claude-accounts-build/debug/AgentCouncil.exe` (port 1420 closed, GUI subsystem, real native frontend bootstrap, isolated data/auth/WebView2, revision 17) and its full runtime suite. User production runtimes/sign-ins were not stopped and no project files were edited. No live provider, signing or Store update.
+
+## Standalone debug GUI launch — 2026-11-26
+
+The 2026-11-24 plain Cargo EXE depended on `build.devUrl` and was incorrectly described as a standalone GUI. API/fixture and Vite browser tests did not establish native startup without a development server.
+
+- `npm run build:debug` now invokes `tauri build --debug --no-bundle --features custom-protocol`. It embeds the frontend and sets the Windows GUI subsystem for this build, while retaining debug compilation and the normal development-server workflow.
+- `node tests/debug-launch.mjs --hold` passed with port 1420 closed: verified PE subsystem 2, actual GUI frontend/native IPC bootstrap, isolated runtime/auth/WebView2 storage, zero running work and revision 16. Computer Use inspected the native connected home screen and Agents execution-mode options at `http://tauri.localhost/`. No native model job was submitted; an optional menu-item automation action was blocked by the popup's different window target.
+- The exact rebuilt `src-tauri/target/debug/AgentCouncil.exe` passed `node tests/runtime.mjs src-tauri/target/debug/AgentCouncil.exe`, including delegation, cancellation, persistence and bootstrap. Rust formatting and diff checks passed. No production settings, provider sign-in, signing or Store release changes.
+
+## Optional delegation mode — 2026-11-24, source/debug only
+
+- Built plain Cargo debug `AgentCouncil.exe` and `CouncilHost.exe` at runtime revision 16. The desktop GUI was later found to require Vite; see the 2026-11-26 standalone launch correction. The API and browser results below remain distinct evidence. Existing settings default to the original mode; delegation requires a lead, selected workers are separate from independent reviewers, and the lead may choose direct execution or analysis/clarification instead of dispatching workers.
+- Passed 26 frontend tests, 42 Rust tests, desktop/mobile frontend builds, `node tests/runtime.mjs src-tauri/target/debug/AgentCouncil.exe`, `node tests/companion.mjs src-tauri/target/debug/AgentCouncil.exe`, 33 `tests/ui.mjs` Edge checks, 20 `tests/companion-ui.mjs` Edge checks, formatting and host dependency boundaries.
+- Added Windows-only `node tests/delegation-phone-ui.mjs` using the embedded debug host, isolated data/auth, fixture CLIs and mobile-sized Edge without Vite. It passed pairing, phone submission, running/waiting assignments, reload recovery, bounded 390px layout and final file content checks. Inspected `.runtime-test/ui-delegation-settings.png`, `.runtime-test/ui-delegation.png` and `.runtime-test/phone-delegation.png`.
+- Runtime fixtures cover sequential Grok/Codex implementation, separate independent review, direct/answer/question decisions, malformed or unselected-worker plans, process failure, reported BLOCKED and cancellation stopping later tasks. Rust tests cover legacy defaults, role validation, unsafe paths, plan limits and persisted task outcomes after later rounds and host restart. The initial UI attempts failed on a worker-button locator and reading settings before the save response; the corrected full suite passed.
+- All provider execution evidence above uses fixtures. No live-account delegation, physical-phone, native WebView rendering, signing, release or Store update was performed. File assignments constrain instructions and plan validation; they are not filesystem isolation for full-access tools. Existing production runtimes and provider sign-ins were not modified by these checks.
+
 ## Store MSIX submission candidate — 2026-11-11
 
 Built the embedded Windows x64 release EXE from application source `244552bb03a4c6dec8c863277b2d3e88a3861d0b` with `npm run tauri -- build --no-bundle -- --locked`. Runtime and companion integration passed against that exact EXE using isolated fixture CLIs and data. These checks exercised the portable release executable before packaging.
@@ -158,3 +190,7 @@ Updated for v3.1.0 locally on Windows, 2026-11-06.
 The installed Postman CLI did not support the skill's `status` command. API checks ran locally through the versioned HTTP contract using Node's built-in HTTP client; no Postman workspace was created or published.
 
 Mobile packaging, Tailscale exposure, device pairing and mobile push delivery are outside this desktop migration.
+
+## Local evidence-transfer A/B pair — 2026-12-02
+
+One owner-authorized live pair used default local Codex as lead and Claude as independent reviewer in a disposable 80-record project, isolated host data and fresh prompts. Both modes started from the same bounded file snapshot and team setup, finished, passed the unchanged `node verify.mjs` check and changed only `records.mjs`. Provider-reported total input was 396,395 tokens with repeated discussion evidence and 372,282 with compact evidence, an observed 6.1% difference. The discussion stage—the mode-controlled stage—reported 119,454 versus 117,502 input tokens and 6,136 versus 3,616 prompt characters. Cache reads and work-stage tokens differed too, so this pair does not prove a 6.1% causal or billing saving. The sanitized local report is `.runtime-test/ab-live.json` and is not a release artifact. No broader provider sweep, reverse-order repeat or physical-device check was performed.

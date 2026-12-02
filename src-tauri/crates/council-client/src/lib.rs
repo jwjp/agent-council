@@ -91,9 +91,11 @@ fn allowed(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/session" | "/state")
         | ("PUT", "/draft")
-        | ("POST", "/pair/complete" | "/jobs" | "/files/read" | "/usage/refresh" | "/logout") => {
-            true
-        }
+        | (
+            "POST",
+            "/pair/complete" | "/jobs" | "/files/read" | "/files/list" | "/files/fingerprint"
+            | "/usage/refresh" | "/logout",
+        ) => true,
         ("POST", p) => p
             .strip_prefix("/jobs/")
             .and_then(|p| p.strip_suffix("/cancel"))

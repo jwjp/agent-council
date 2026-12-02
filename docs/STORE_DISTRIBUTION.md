@@ -1,6 +1,6 @@
 # Microsoft Store distribution assessment
 
-Updated 2026-11-13. Agent Council `3.2.0.0` is publicly listed and installs from Microsoft Store. The installed package reports `SignatureKind: Store`. On the owner's Windows PC, AppsFolder activation started the package-local runtime, which reported the Store update channel and completed a read-only request through the existing Claude Code sign-in. [Public Store listing](https://apps.microsoft.com/detail/9P6TSDW87WP3?hl=en-US&gl=US)
+Updated 2026-11-18. Agent Council `3.2.1.0` is publicly published on Microsoft Store according to the owner's 2026-11-18 Partner Center Submission 2 screenshot. The owner completed the test-flight update to `3.2.1.0` and reports retained data and Korean language preference. Read-only inspection confirmed `SignatureKind: Store`, `Status: Ok`, the same package family, and installed executable SHA-256 `63b8a773384a27ce5403222183f061566ab2cfdeb42d6d35a2dccf1f7f671d08`, matching the verified beta.4 release. The owner's subsequent screenshots show a fresh Korean README summary completed by Claude Code with four reviewers (Codex, Antigravity, Grok and Cursor Agent), discussion, final synthesis and zero compared file changes. [Public Store listing](https://apps.microsoft.com/detail/9P6TSDW87WP3?hl=en-US&gl=US)
 
 ## Recommendation and costs
 
@@ -32,7 +32,7 @@ npm run tauri -- build --no-bundle -- --locked
 
 The candidate uses package version `3.2.0.0` with the current `3.2.0-beta.3` app, targets Windows 11 x64 and starts the application directly. It uses the confirmed Store publisher and the Store version convention with a zero fourth component. There is no trial launcher, test identity marker, auth fixture or CLI bundled in the package. [Store package requirements](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements).
 
-The uploaded `AgentCouncil-Store-3.2.0.0-x64.msix` shows `Validated` and **Packages** shows `Complete` in the owner's Partner Center screenshot. Windows App Certification Kit and Store-signed installation remain open. [Upload MSIX packages](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/device-families) · [Candidate verification](verification.md#store-msix-submission-candidate--2026-11-11).
+The initial `AgentCouncil-Store-3.2.0.0-x64.msix` was validated and published. Store-signed installation and the subsequent `3.2.1.0` test-flight update are recorded above. The detailed certification report and local Windows App Certification Kit evidence remain open. [Upload MSIX packages](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/device-families) · [Candidate verification](verification.md#store-msix-submission-candidate--2026-11-11).
 
 ## Compatibility trial results
 
@@ -49,7 +49,7 @@ npm run tauri -- build --debug --no-bundle
 
 Source `49b327e` [passed the hosted trial](https://github.com/jwjp/agent-council/actions/runs/42971839499). Windows registered and launched the app via AppsFolder. Win32 process queries confirmed the registered identity for both GUI and `--serve`. All six CLI fixtures ran, including reads from the external project and reference directory and a fixture write to the project. Closing the GUI preserved an active job, reopening reused the engine, and cancellation stopped the fixture process tree. The idle package upgrade retained the selected project, draft, history and job state. Uninstall removed the package registration and preserved the external project. Downloaded both packages and confirmed their embedded EXE SHA-256 matched the verified beta.3 bytes. [Trial artifacts](https://github.com/jwjp/agent-council/actions/runs/42971839499/artifacts/13834045526).
 
-The local Windows 11 non-elevated attempt failed with `0x80073D2B` when deployment encountered unsigned executable activation. The hosted elevated installation succeeded. The trial uses no local certificate import or Windows security setting changes. Provider login reuse was outside the isolated fixture check. Update while active, clean Windows 11 startup without developer tools, production data migration and Store servicing remain open. [Detailed verification](verification.md#windows-msix-compatibility-trial--2026-11-11).
+The local Windows 11 non-elevated attempt failed with `0x80073D2B` when deployment encountered unsigned executable activation. The hosted elevated installation succeeded. The trial uses no local certificate import or Windows security setting changes. Provider login reuse was outside the isolated fixture check. Update while active, clean Windows 11 startup without developer tools and portable-to-Store data migration remain open. The later Store-delivered flight update is recorded above. [Detailed verification](verification.md#windows-msix-compatibility-trial--2026-11-11).
 
 ## Windows package data and updates
 
@@ -74,6 +74,8 @@ Store policies require external software dependencies to be disclosed at the sta
 
 ## Next steps
 
+The owner's follow-up Store-build test completed file creation, four independent reviews and final reporting. Screenshots show one added `STORE_TEST.md` with the requested two lines in the non-Git comparison. The owner reports the results/diff remain after closing and reopening the app and subsequently confirmed the unsent Korean draft also remains, with a screenshot of the composer. These are GUI-reopen checks; draft retention across a package upgrade, a host/PC restart and active-job Store servicing remain separate checks.
+
 1. Review the detailed certification report in Partner Center for product `9P6TSDW87WP3`. [MSIX certification process](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-certification-process).
-2. Verify Store servicing during active work when a newer Store package is available. A clean Windows installation and the other live CLI adapters have not been checked with the Store-signed build.
+2. Public Submission 2 is published: the owner's 2026-11-18 overview shows the product updated and the latest product available in Microsoft Store after promotion of the tested `3.2.1.0` flight package. Verify acquisition outside the flight when an appropriate test account/device is available; the already updated flight installation does not need a second update for the same package version. The owner's fresh five-agent read-only workflow passed after the upgrade. Active-job servicing, draft/phone-pair retention across the Store update, a clean Windows installation and a fresh Gemini CLI request remain unverified.
 3. Keep the [English/Korean listing](STORE_LISTING.md), [privacy policy](PRIVACY.md) and [certification notes](STORE_CERTIFICATION.md) available for the certification response or future updates. The last testing screenshot showed an empty Credentials section. Decide whether a later release should offer a portable-data import.

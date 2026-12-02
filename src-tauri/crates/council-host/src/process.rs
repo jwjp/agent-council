@@ -312,6 +312,9 @@ pub struct Parsed {
     pub preview: String,
     pub input: u64,
     pub output: u64,
+    pub uncached_input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_creation: Option<u64>,
     pub has_usage: bool,
     pub failed: bool,
     pub error: String,
@@ -368,6 +371,19 @@ impl Parsed {
                 }
             }
             "claude" => {
+                if kind == "stream_event"
+                    && e["event"]["type"] == "content_block_start"
+                    && e["event"]["content_block"]["type"] == "tool_use"
+                {
+                    tool = Some(
+                        e["event"]["content_block"]["name"]
+                            .as_str()
+                            .unwrap_or("Tool")
+                            .chars()
+                            .take(45)
+                            .collect(),
+                    );
+                }
                 if kind == "stream_event" && e["event"]["delta"]["type"] == "text_delta" {
                     self.preview
                         .push_str(e["event"]["delta"]["text"].as_str().unwrap_or(""));
@@ -377,6 +393,10 @@ impl Parsed {
                     self.failed = e["is_error"].as_bool().unwrap_or(false);
                     usage = e["usage"].clone();
                     if let Some(u) = usage.as_object_mut() {
+                        self.uncached_input = u.get("input_tokens").and_then(Value::as_u64);
+                        self.cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+                        self.cache_creation =
+                            u.get("cache_creation_input_tokens").and_then(Value::as_u64);
                         let total = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
                             + u.get("cache_read_input_tokens")
                                 .and_then(Value::as_u64)
@@ -458,6 +478,14 @@ impl Parsed {
             self.output = n;
             self.has_usage = true;
         }
+        if name != "claude" {
+            if let Some(cached) = usage["cached_input_tokens"]
+                .as_u64()
+                .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
+            {
+                self.cache_read = Some(cached);
+            }
+        }
         // Prevent malformed or exceptionally verbose provider output from exhausting memory.
         // Keep the beginning: tail slicing breaks sentences and Markdown links.
         // The final answer is retained separately from this bounded preview.
@@ -524,17 +552,22 @@ where
     let mut error_open = true;
     let deadline = tokio::time::sleep(Duration::from_secs(600));
     tokio::pin!(deadline);
-    let mut last = Instant::now() - Duration::from_secs(5);
+    // Flush on a timer as well as input: a quiet CLI must not strand its last delta.
+    let mut notes_tick = tokio::time::interval(Duration::from_millis(250));
+    notes_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_note = String::new();
     let result:Result<()> = async {
         while output_open||error_open {tokio::select! {
             _=cancel.cancelled()=>anyhow::bail!("Cancelled"),
             _=&mut deadline=>anyhow::bail!("CLI timed out after 600 seconds"),
+            _=notes_tick.tick()=>{
+                if parsed.preview!=last_note&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
+            },
             line=stdout.next_line(),if output_open=>match line? {Some(line)=>{
                 anyhow::ensure!(line.len()<4_000_000,"CLI output line exceeded limit");
                 if let Some(tool)=parsed.line(name,&line){emit("tool",&tool,Value::Null);}
                 if let Some(limits)=parsed.limits.take(){emit("limits","",limits);}
-                if last.elapsed()>=Duration::from_secs(3)&&parsed.preview!=last_note&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);last=Instant::now();}
+                if last_note.is_empty()&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
             },None=>output_open=false},
             line=stderr.next_line(),if error_open=>match line?{Some(line)=>{parsed.error.push_str(&line);parsed.error.push('\n');if parsed.error.len()>8000{parsed.error=parsed.error.chars().rev().take(4000).collect::<String>().chars().rev().collect();}},None=>error_open=false}
         }}
@@ -573,7 +606,7 @@ where
         emit(
             "usage",
             "",
-            json!({"input_tokens":parsed.input,"output_tokens":parsed.output}),
+            json!({"input_tokens":parsed.input,"output_tokens":parsed.output,"uncached_input_tokens":parsed.uncached_input,"cache_read_input_tokens":parsed.cache_read,"cache_creation_input_tokens":parsed.cache_creation}),
         );
     }
     Ok(parsed)
@@ -670,6 +703,17 @@ unsafe impl Send for JobGuard {}
 mod tests {
     use super::*;
     #[test]
+    fn claude_progress_uses_public_text_and_tool_start() {
+        let mut parsed = Parsed::default();
+        parsed.line("claude", r#"{"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"private"}}}"#);
+        assert!(parsed.preview.is_empty());
+        parsed.line("claude", r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"Checking files."}}}"#);
+        assert_eq!(parsed.preview, "Checking files.");
+        let tool = parsed.line("claude", r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read","input":{}}}}"#);
+        assert_eq!(tool.as_deref(), Some("Read"));
+        assert!(parsed.answer.is_empty());
+    }
+    #[test]
     fn cursor_alias_takes_priority_over_generic_agent_on_path() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let grok = root.join("grok");
@@ -757,6 +801,10 @@ mod tests {
         let mut p = Parsed::default();
         p.line("claude",r#"{"type":"result","result":"ok","usage":{"input_tokens":10,"cache_read_input_tokens":30,"output_tokens":5}}"#);
         assert_eq!((p.input, p.output), (40, 5));
+        assert_eq!(
+            (p.uncached_input, p.cache_read, p.cache_creation),
+            (Some(10), Some(30), None)
+        );
     }
     #[test]
     fn codex_final_does_not_repeat_streamed_text() {

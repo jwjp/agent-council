@@ -4,7 +4,15 @@ use serde_json::Value;
 
 pub const AGENTS: [&str; 6] = ["codex", "claude", "agy", "grok", "agent", "gemini"];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RUNTIME_REVISION: u32 = 13;
+pub const RUNTIME_REVISION: u32 = 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMode {
+    #[default]
+    Compact,
+    Repeat,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Runtime {
@@ -32,6 +40,18 @@ pub struct Job {
     pub id: String,
     pub folder: String,
     pub request: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub evidence_mode: EvidenceMode,
+    #[serde(default)]
+    pub fresh_context: bool,
+    #[serde(default)]
+    pub setup_hash: String,
+    #[serde(default)]
+    pub baseline_hash: Option<String>,
+    #[serde(default)]
+    pub baseline_skipped: Option<usize>,
     pub request_id: String,
     pub status: String,
     pub time: String,
@@ -63,5 +83,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runtime.revision, 0);
+        let job: Job = serde_json::from_str(r#"{"id":"old","folder":"/work","request":"inspect","request_id":"one","status":"done","time":""}"#).unwrap();
+        assert_eq!(job.evidence_mode, EvidenceMode::Compact);
+        assert!(!job.fresh_context);
+        assert!(job.baseline_hash.is_none());
     }
 }

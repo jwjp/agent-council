@@ -7,12 +7,19 @@ Decision recorded 2026-11-06: keep development fast with unsigned debug builds. 
 | Path | Intended behavior | Current implementation |
 | --- | --- | --- |
 | Local development | `npm run tauri dev`, or debug Rust engine + `npm run dev`; frontend hot reload and incremental Rust builds; no external signing | Available |
+| Standalone debug EXE | `npm run build:debug` embeds the frontend with `custom-protocol`, uses the debug profile and skips installers; `node tests/debug-launch.mjs` verifies Windows launch without Vite | Available |
 | Push / pull request checks | Type/build/format/unit/integration/UI checks without a signing wait | `.github/workflows/check.yml`; already uses npm and Rust caches |
 | Public release | Exact revision/tag → optimized build and checks → trusted signing and verification → ZIP → GitHub Release | Signed release automation is not implemented; v3.1.0 was published as unsigned portable EXE/ZIP |
 
 A future public release workflow should run on version tags or explicit manual dispatch, not every ordinary push. Tagging alone must not bypass checks or signing approval. Keep caches, but do not promise instantaneous Rust builds: first builds, dependency changes, linking and release LTO still take time. The UI can usually be iterated through hot reload without rebuilding the optimized executable.
 
 No elapsed-time guarantee is established for provider review or hosted builds. SignPath's initial project review is distinct from the manual approval required for **each release signing request**. Once that approval is supplied, the configured signing/packaging/publishing steps can continue automatically.
+
+## Directly runnable debug app
+
+Use `npm run build:debug` when handing someone `src-tauri/target/debug/AgentCouncil.exe` to open directly. The Tauri build command runs the frontend build and enables `custom-protocol`, which embeds the UI instead of requesting `http://127.0.0.1:1420`. This standalone build also uses the Windows GUI subsystem, so it does not open a console window. It remains an unsigned debug build, not a release.
+
+A plain `cargo build` is for development with Vite running. It can overwrite the same EXE with a build that depends on the development server. An API-only `--serve` test or a Vite browser test cannot establish that the native GUI opens without Vite. After a standalone rebuild, run `node tests/debug-launch.mjs` on Windows with port 1420 closed; the test isolates runtime data, provider auth and WebView2 storage and checks that the actual rendered frontend invokes native bootstrap. Inspect the native window as a separate visual check.
 
 ## Is signing necessary?
 
@@ -24,7 +31,7 @@ No elapsed-time guarantee is established for provider review or hosted builds. S
 
 ## Distribution channel and signing providers
 
-Microsoft Store MSIX is a separate distribution channel. Microsoft provides package signing after certification. Store-listed MSI/EXE installers still need publisher signing. On 2026-11-13, the public Store listing and installation of Store-signed version `3.2.0.0` were verified. The installed app reported the Windows package update channel. Store servicing across versions remains unverified. See [Store distribution and trial evidence](STORE_DISTRIBUTION.md).
+Microsoft Store MSIX is a separate distribution channel. Microsoft provides package signing after certification. Store-listed MSI/EXE installers still need publisher signing. The public `3.2.0.0` installation and Windows package update channel were verified on 2026-11-13. On 2026-11-18, the owner completed the Store flight update to `3.2.1.0` and reported retained data and Korean preference. Read-only inspection confirmed the package family, Store signature and EXE hash matching beta.4. Active-job servicing remains unverified. See [Store distribution and trial evidence](STORE_DISTRIBUTION.md).
 
 The following third-party provider conditions were last checked on 2026-11-06.
 

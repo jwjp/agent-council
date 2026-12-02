@@ -1,6 +1,6 @@
 [package]
 name = "agent-council"
-version = "3.2.0-beta.4"
+version = "3.2.0-beta.5"
 edition = "2021"
 default-run = "AgentCouncil"
 
@@ -9,7 +9,7 @@ members = ["crates/council-core", "crates/council-host", "crates/council-client"
 resolver = "2"
 
 [workspace.package]
-version = "3.2.0-beta.4"
+version = "3.2.0-beta.5"
 edition = "2021"
 
 [[bin]]
@@ -18,6 +18,9 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 tauri = { version = "2", features = [] }

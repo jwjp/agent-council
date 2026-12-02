@@ -1,21 +1,41 @@
 import type { Activity, Job, Settings } from "./types";
 import { workflowProgress } from "./workflow";
 import "./workflow.css";
+import { agentName } from "./types";
 
 export function WorkflowProgress({
   job,
   events,
   settings,
+  labels,
   t,
 }: {
   job: Job | null;
   events: Activity[];
   settings: Pick<Settings, "coder" | "reviewers">;
+  labels?: Record<string, string>;
   t: (en: string, ko: string) => string;
 }) {
   if (!job) return null;
   const flow = workflowProgress(job, events, settings);
+  const plan = events.find(
+    (e) => e.job === job.id && e.kind === "delegation_plan",
+  )?.data as
+    | {
+        summary: string;
+        tasks: { agent: string; instruction: string; files: string[]; depends_on?: number[] }[];
+      }
+    | undefined;
   const label: Record<string, string> = {
+    plan: t("Plan", "계획"),
+    delegation: t("Tasks", "위임 작업"),
+    integration: t("Integrate", "통합·확인"),
+    ...Object.fromEntries(
+      (plan?.tasks || []).map((_, i) => [
+        `delegate:${i + 1}`,
+        `${t("Task", "위임")} ${i + 1}`,
+      ]),
+    ),
     work: t("Work", "작업"),
     review: t("Review", "검토"),
     refinement: t("Improve", "의견 반영"),
@@ -25,6 +45,21 @@ export function WorkflowProgress({
     question: t("Your input", "답변 대기"),
   };
   const titles: Record<string, string> = {
+    delegation: t("Running independent tasks in separate working copies · up to 2 at once", "별도 작업 폴더에서 독립 작업 실행 · 최대 2개 동시 진행"),
+    plan: t(
+      "Planning the scope and assignments",
+      "범위와 작업 분배를 판단하고 있어요",
+    ),
+    integration: t(
+      "Integrating and checking worker results",
+      "작업 결과를 통합하고 확인하고 있어요",
+    ),
+    ...Object.fromEntries(
+      (plan?.tasks || []).map((task, i) => [
+        `delegate:${i + 1}`,
+        `${agentName(task.agent, labels)} · ${t("Task", "위임 작업")} ${i + 1}`,
+      ]),
+    ),
     work: t("Working on your request", "요청을 살펴보고 있어요"),
     review: t(
       "Gathering independent perspectives",
@@ -107,6 +142,50 @@ export function WorkflowProgress({
           </li>
         ))}
       </ol>
+      {plan && (
+        <details className="delegation-plan" open>
+          <summary>{t("Delegation plan", "위임 계획")}</summary>
+          <p>{plan.summary}</p>
+          <ol>
+            {plan.tasks.map((task, i) => {
+              const phase = events
+                .filter(
+                  (e) =>
+                    e.job === job.id &&
+                    e.kind === "phase" &&
+                    e.stage === `delegate:${i + 1}`,
+                )
+                .at(-1)?.text;
+              const status =
+                phase === "Done"
+                  ? t("Applied", "반영 완료")
+                  : phase === "Failed"
+                    ? t("Failed", "실패")
+                    : phase === "Awaiting merge"
+                      ? t("Waiting to apply changes", "변경 반영 대기")
+                    : phase === "Not applied"
+                      ? t("Not applied", "미반영")
+                    : phase
+                      ? flow.running
+                        ? t("Running", "실행 중")
+                        : t("Stopped", "중지")
+                      : flow.running
+                        ? t("Waiting", "대기")
+                        : t("Not run", "미실행");
+              return (
+                <li key={i}>
+                  <strong>
+                    {agentName(task.agent, labels)} · {status}
+                  </strong>
+                  <p>{task.instruction}</p>
+                  <small>{task.files.join(", ")}</small>
+                  {!!task.depends_on?.length && <small> · {t("After tasks", "선행 작업")} {task.depends_on.join(", ")}</small>}
+                </li>
+              );
+            })}
+          </ol>
+        </details>
+      )}
     </section>
   );
 }

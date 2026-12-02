@@ -1,6 +1,7 @@
 use crate::model::{data_dir, Settings};
 use anyhow::{bail, ensure, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use similar::TextDiff;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,7 +53,68 @@ struct Change {
     truncated: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceRequest {
+    path: String,
+    start_line: usize,
+    end_line: usize,
+}
+
 impl Changes {
+    pub(crate) fn requested_evidence(
+        &self,
+        settings: &Settings,
+        json_request: &str,
+    ) -> Result<String> {
+        let request: EvidenceRequest = serde_json::from_str(json_request)?;
+        ensure!(
+            request.start_line >= 1
+                && request.end_line >= request.start_line
+                && request.end_line - request.start_line < 80,
+            "Request up to 80 source lines."
+        );
+        let change = self
+            .files
+            .iter()
+            .find(|file| file.path == request.path && file.kind != "deleted")
+            .ok_or_else(|| anyhow::anyhow!("Request a changed, existing project file."))?;
+        let preview = crate::files::read(
+            &settings.folder,
+            &[],
+            &settings.agent_profiles,
+            &format!("{}:{}", request.path, request.start_line),
+        )?;
+        let lines = preview
+            .text
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let number = preview.start_line + index;
+                (number >= request.start_line && number <= request.end_line)
+                    .then(|| format!("{number}: {line}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ensure!(
+            !lines.is_empty(),
+            "Requested lines are outside the bounded preview."
+        );
+        let patch = change.patch.as_deref().unwrap_or("Patch unavailable");
+        Ok(format!(
+            "File: {}\nCurrent source lines {}–{}:\n{}\n\nBounded patch excerpt:\n{}{}",
+            request.path,
+            request.start_line,
+            request.end_line,
+            crate::engine::clip(&lines, 5000),
+            crate::engine::clip(patch, 2000),
+            if change.truncated || patch.len() > 2000 {
+                "\n[Patch excerpt incomplete.]"
+            } else {
+                ""
+            }
+        ))
+    }
     fn unavailable() -> Self {
         Self {
             available: false,
@@ -62,7 +124,7 @@ impl Changes {
         }
     }
 
-    pub(crate) fn evidence(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         if !self.available {
             return "No comparable project snapshots are available.".into();
         }
@@ -82,22 +144,62 @@ impl Changes {
             }
             result.push_str(&row);
         }
-        for patch in self.files.iter().filter_map(|file| file.patch.as_deref()) {
-            let remaining = 6000usize.saturating_sub(result.len());
-            if remaining == 0 {
-                break;
-            }
-            result.push_str(&patch[..patch.floor_char_boundary(remaining.min(patch.len()))]);
-            result.push('\n');
-        }
         if self.files.is_empty() {
             result.push_str("No changes were observed in comparable files.");
+        }
+        result
+    }
+
+    pub(crate) fn evidence(&self) -> String {
+        let mut result = self.summary();
+        let patches = self
+            .files
+            .iter()
+            .filter(|file| file.patch.is_some())
+            .collect::<Vec<_>>();
+        let per_file = (6000usize.saturating_sub(result.len()) / patches.len().max(1)).min(1200);
+        for file in patches {
+            if per_file < 80 {
+                break;
+            }
+            let patch = file.patch.as_deref().unwrap_or("");
+            let end = patch.floor_char_boundary(per_file.min(patch.len()));
+            result.push_str(&format!("\nExcerpt for {}:\n{}", file.path, &patch[..end]));
+            if file.truncated || end < patch.len() {
+                result.push_str("\n[Excerpt incomplete; inspect this file directly.]");
+            }
         }
         result
     }
 }
 
 impl Capture {
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(match self.source {
+            Source::Git => b"git".as_slice(),
+            Source::Folder => b"folder".as_slice(),
+        });
+        hash.update(self.skipped.to_le_bytes());
+        for (path, content) in &self.files {
+            hash.update(path.len().to_le_bytes());
+            hash.update(path.as_bytes());
+            match content {
+                Some(bytes) => {
+                    hash.update([1]);
+                    hash.update(bytes.len().to_le_bytes());
+                    hash.update(bytes);
+                }
+                None => hash.update([0]),
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn skipped(&self) -> usize {
+        self.skipped
+    }
+
     pub(crate) async fn take(settings: &Settings) -> Option<Arc<Self>> {
         Self::take_with_previous(settings, None).await.map(Arc::new)
     }
@@ -517,4 +619,78 @@ fn text_patch(
             .header(&format!("Before: {path}"), &format!("After: {path}"))
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_excerpt_reaches_later_changed_files() {
+        let changes = Changes {
+            available: true,
+            source: Some(Source::Folder),
+            skipped: 0,
+            files: vec![
+                Change {
+                    path: "a.rs".into(),
+                    kind: "modified",
+                    patch: Some("a".repeat(16_000)),
+                    truncated: true,
+                },
+                Change {
+                    path: "b.rs".into(),
+                    kind: "modified",
+                    patch: Some("B evidence".into()),
+                    truncated: false,
+                },
+            ],
+        };
+        let evidence = changes.evidence();
+        assert!(evidence.contains("Excerpt for a.rs:"));
+        assert!(evidence.contains("Excerpt for b.rs:\nB evidence"));
+        assert!(evidence.len() < 6_500);
+        assert!(!changes.summary().contains("B evidence"));
+    }
+    #[test]
+    fn requested_evidence_is_limited_to_changed_project_lines() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("changed.rs"), "first\nsecond\nthird\n").unwrap();
+        std::fs::write(root.join("other.rs"), "private to this request\n").unwrap();
+        let mut settings = Settings::default();
+        settings.folder = root.to_string_lossy().into_owned();
+        let changes = Changes {
+            available: true,
+            source: Some(Source::Folder),
+            skipped: 0,
+            files: vec![Change {
+                path: "changed.rs".into(),
+                kind: "modified",
+                patch: Some("+second".into()),
+                truncated: false,
+            }],
+        };
+        let excerpt = changes
+            .requested_evidence(
+                &settings,
+                r#"{"path":"changed.rs","start_line":2,"end_line":2}"#,
+            )
+            .unwrap();
+        assert!(excerpt.contains("2: second"));
+        assert!(!excerpt.contains("1: first"));
+        assert!(changes
+            .requested_evidence(
+                &settings,
+                r#"{"path":"other.rs","start_line":1,"end_line":1}"#
+            )
+            .is_err());
+        assert!(changes
+            .requested_evidence(
+                &settings,
+                r#"{"path":"changed.rs","start_line":1,"end_line":100}"#
+            )
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

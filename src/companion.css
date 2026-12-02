@@ -223,6 +223,7 @@ small {
   margin-top: 5px;
   word-break: break-word;
 }
+.phone-files-button { flex: none; min-width: 34px; min-height: 34px; display: grid; place-items: center; border-radius: 9px; color: var(--accent); background: var(--soft); }
 .connection {
   display: flex;
   gap: 5px;
@@ -541,6 +542,7 @@ small {
   font-weight: 500;
 }
 .phone-composer {
+  position: relative;
   flex: none;
   margin: 9px 14px 0;
   padding: 11px 12px 8px;
@@ -565,12 +567,19 @@ small {
 .phone-composer textarea::placeholder {
   color: #a0a5b2;
 }
-.phone-composer > div {
+.phone-composer .file-chips { display: flex; flex-wrap: wrap; gap: 5px; padding-bottom: 7px; }
+.phone-composer .file-chips button { display: flex; align-items: center; gap: 4px; max-width: 100%; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--soft); color: var(--accent); font-size: 11px; }
+.phone-composer .file-chips button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-mention-menu { position: absolute; bottom: calc(100% + 5px); left: 0; right: 0; max-height: min(200px, 35vh); overflow: auto; z-index: 8; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px #0002; padding: 4px; }
+.phone-mention-menu button { display: block; width: 100%; min-height: 36px; text-align: left; padding: 7px; font-size: 12px; overflow-wrap: anywhere; }
+.phone-mention-menu button[aria-selected="true"] { background: var(--soft); }
+.phone-mention-menu p { padding: 7px; color: var(--muted); font-size: 12px; }
+.phone-composer > .phone-composer-tools {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-.phone-composer > div > span {
+.phone-composer > .phone-composer-tools > span {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -733,6 +742,22 @@ small {
   padding: 18px 23px calc(24px + env(safe-area-inset-bottom));
   box-shadow: 0 -8px 50px #161b3020;
 }
+.project-sheet { padding: 12px; }
+.project-sheet .project-files { color: #303640; }
+.project-sheet .project-files > header, .project-sheet .project-search, .project-sheet .project-crumbs, .project-sheet .project-file-row, .project-sheet .project-file-name { display: flex; align-items: center; }
+.project-sheet .project-files > header { gap: 10px; padding: 3px 4px 10px; }
+.project-sheet .project-files > header strong { font-size: 15px; }
+.project-sheet .project-files .grow { flex: 1; }
+.project-sheet .project-search { gap: 8px; padding: 8px; border: 1px solid var(--line); border-radius: 9px; }
+.project-sheet .project-search input { width: 100%; border: 0; outline: 0; font: inherit; font-size: 16px; }
+.project-sheet .project-crumbs { flex-wrap: wrap; gap: 4px; padding: 10px 0; font-size: 11px; }
+.project-sheet .project-crumbs span { display: flex; align-items: center; }
+.project-sheet .project-file-list { max-height: 55vh; overflow: auto; }
+.project-sheet .project-file-row { gap: 8px; border-bottom: 1px solid var(--line); }
+.project-sheet .project-file-name { flex: 1; min-width: 0; gap: 8px; min-height: 42px; text-align: left; justify-content: flex-start; font-size: 12px; }
+.project-sheet .project-file-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-sheet .project-attach { min-width: 38px; min-height: 42px; color: var(--accent); font-weight: 700; }
+.project-sheet .project-file-list p { padding: 10px 3px; color: var(--muted); font-size: 12px; }
 .phone-sheet > header {
   display: flex;
   align-items: center;

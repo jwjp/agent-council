@@ -16,14 +16,16 @@ import { createServer } from "node:net";
 import assert from "node:assert/strict";
 
 const root = mkdtempSync(join(tmpdir(), "council-phone-ui-")),
+  data = join(root, "data"),
   project = join(root, "project"),
   bin = join(root, "bin");
 mkdirSync(project);
 mkdirSync(bin);
+mkdirSync(data);
 mkdirSync(".runtime-test", { recursive: true });
 writeFileSync(join(project, "main.rs"), "fn main() {}\n// 한글 파일 내용\n");
 writeFileSync(
-  join(root, "settings.json"),
+  join(data, "settings.json"),
   JSON.stringify({
     folder: project,
     coder: "claude",
@@ -34,7 +36,7 @@ writeFileSync(
 );
 const env = {
   ...process.env,
-  AGENT_COUNCIL_DATA: root,
+  AGENT_COUNCIL_DATA: data,
   AGENT_COUNCIL_AUTH_HOME: root,
   CLAUDE_CONFIG_DIR: join(root, ".claude"),
   GROK_HOME: join(root, ".grok"),
@@ -139,7 +141,7 @@ try {
   await expect(page.getByText("Engine connected", { exact: true })).toBeVisible(
     { timeout: 25000 },
   );
-  runtime = JSON.parse(readFileSync(join(root, "runtime.json"), "utf8"));
+  runtime = JSON.parse(readFileSync(join(data, "runtime.json"), "utf8"));
   const local = async (
     path,
     body,
@@ -307,6 +309,22 @@ try {
   pass(
     "Korean composition, Shift+Enter, focus/language changes and private drafts survive reload",
   );
+  await phone.getByRole("button", { name: "프로젝트 파일 보기" }).click();
+  const phoneFiles = phone.getByRole("dialog", { name: "프로젝트 파일" });
+  await expect(phoneFiles.getByRole("button", { name: "main.rs", exact: true })).toBeVisible();
+  await phoneFiles.getByRole("button", { name: "요청에 추가: main.rs" }).click();
+  await expect(input).toHaveValue(/@\{main\.rs\}/);
+  await expect.poll(() => phone.evaluate(() => fetch("/companion/v1/state").then((response) => response.json()).then((state) => state.draft_attachments?.[0]?.fingerprint))).toMatch(/^sha256:/);
+  await phone.reload();
+  await expect(input).toHaveValue(/@\{main\.rs\}/);
+  await phone.getByRole("button", { name: "선택 해제: main.rs" }).click();
+  await expect(input).not.toHaveValue(/@\{main\.rs\}/);
+  await input.fill("@ma");
+  await expect(phone.getByRole("listbox", { name: "프로젝트 파일" }).getByRole("option", { name: /main.rs/ })).toBeVisible();
+  await input.press("Enter");
+  await expect(input).toHaveValue("@{main.rs}");
+  await input.fill("한글 초안 보관\n");
+  pass("Phone project browser, removable file chip and @ search preserve the draft");
   await input.focus();
   await input.evaluate((el) => {
     el.dispatchEvent(
@@ -758,10 +776,10 @@ try {
 } finally {
   await browser?.close();
   web?.kill();
-  if (existsSync(join(root, "runtime.json"))) {
+  if (existsSync(join(data, "runtime.json"))) {
     try {
       const descriptor = JSON.parse(
-        readFileSync(join(root, "runtime.json"), "utf8"),
+        readFileSync(join(data, "runtime.json"), "utf8"),
       );
       process.kill(descriptor.pid);
     } catch {}

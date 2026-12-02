@@ -141,6 +141,9 @@ try {
             text: "fn main() {}",
             truncated: false,
           };
+        if (args.path === "/files/list")
+          return { entries: [{ path: "main.rs", name: "main.rs", directory: false, fingerprint: "fixture-fingerprint" }], truncated: false };
+        if (args.path === "/files/fingerprint") return { fingerprint: "sha256:fixture" };
         throw { status: 400, message: "Unexpected companion operation" };
       },
     };
@@ -186,9 +189,16 @@ try {
       page.evaluate(() => window.fixtureCalls.some((c) => c.path === "/draft")),
     )
     .toBe(true);
+  await page.getByRole("button", { name: "Browse project files" }).click();
+  const files = page.getByRole("dialog", { name: "Project files" });
+  await expect(files.getByRole("button", { name: "main.rs", exact: true })).toBeVisible();
+  await files.getByRole("button", { name: "Add to request: main.rs" }).click();
+  await expect(input).toHaveValue(/@\{main\.rs\}/);
+  assert.ok(await page.evaluate(() => window.fixtureCalls.some((c) => c.path === "/files/list")));
+  await page.getByRole("button", { name: "Remove file: main.rs" }).click();
   await page.screenshot({ path: ".runtime-test/native-phone-report.png" });
   console.log(
-    "PASS file preview, external browser command and private draft use the native bridge",
+    "PASS file preview, project browsing, external browser command and private draft use the native bridge",
   );
   await page.reload();
   await expect(

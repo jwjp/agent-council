@@ -31,6 +31,8 @@ const settings = object({
     uniqueItems: true,
     items: agent,
   },
+  execution_mode: { enum: ["review", "delegate"], default: "review", description: "Delegation requires a lead; up to two independent workers execute in bounded working copies with dependency/file/account serialization and baseline-checked plan-order application before optional independent review." },
+  workers: { type: "array", uniqueItems: true, items: agent, description: "Implementation workers, distinct from lead and independent reviewers." },
   agent_profiles: {
     type: "array",
     description:
@@ -95,7 +97,7 @@ const paths = {
     get: {
       operationId: "snapshot",
       description:
-        "Settings, current project messages, latest job, bounded activity snapshot, usage, durable cursor and running_jobs count. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note and up to 40 events of each milestone/tool/error kind; full durable history remains available through SSE replay.",
+        "Settings, current project messages, latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; full durable history remains available through SSE replay.",
       responses,
     },
   },
@@ -152,8 +154,9 @@ const paths = {
   "/draft": {
     put: {
       operationId: "saveDraft",
+      description: "Save the draft in the application database for an absolute project path, including a deleted project directory. No file is written in the project. Existing paths retain canonical identity; missing paths retain their normalized absolute identity.",
       requestBody: body({
-        ...object({ folder: string, text: { ...string, maxLength: 64000 } }),
+        ...object({ folder: string, text: { ...string, maxLength: 64000 }, attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: string }) } }),
         required: ["folder", "text"],
       }),
       responses,
@@ -187,6 +190,20 @@ const paths = {
       },
     },
   },
+  "/files/list": {
+    get: {
+      operationId: "listProjectFiles",
+      description: "Browse a project-relative directory or search recursively. Hidden, generated, private and symbolic-link paths are omitted. The listing is bounded; truncated indicates incomplete results.",
+      parameters: [
+        { name: "path", in: "query", schema: { ...string, maxLength: 1024 } },
+        { name: "query", in: "query", schema: { ...string, maxLength: 100 } },
+      ],
+      responses: { ...responses, 200: { description: "Project entries", content: json(object({ entries: { type: "array", items: object({ path: string, name: string, directory: { type: "boolean" }, fingerprint: { type: ["string", "null"] } }) }, truncated: { type: "boolean" } })) } },
+    },
+  },
+  "/files/fingerprint": {
+    post: { operationId: "fingerprintSelectedFile", description: "Return a scoped SHA-256 content fingerprint for files up to 16 MiB, or a metadata fingerprint for larger files. Used to detect changes before job acceptance.", requestBody: body(object({ path: string })), responses },
+  },
   "/jobs": {
     post: {
       operationId: "startJob",
@@ -196,6 +213,9 @@ const paths = {
         ...object({
           request: { ...string, minLength: 1, maxLength: 64000 },
           request_id: { ...string, minLength: 1, maxLength: 128 },
+          attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: { type: ["string", "null"] } }) },
+          evidence_mode: { enum: ["compact", "repeat"], description: "Desktop A/B evidence transfer mode. Defaults to compact; repeat resends the bounded change excerpt to discussion participants." },
+          fresh_context: { type: "boolean", description: "Opt-in A/B run without earlier project conversation in model prompts. Defaults to false." },
         }),
         required: ["request", "request_id"],
       }),
@@ -251,6 +271,20 @@ const paths = {
           }),
         },
       },
+    },
+  },
+  "/jobs/efficiency": {
+    get: { operationId: "recentJobEfficiency", description: "Latest 20 jobs in the selected project, with evidence mode, fresh-context flag, setup and bounded baseline hashes, reported stage usage, review-process counts, change count and optional manual assessment. Request text is abbreviated.", responses },
+  },
+  "/jobs/{id}/assessment": {
+    put: { operationId: "assessJob", description: "Record a manual outcome for a job in the selected project. This is a human check, not an automatic quality score.", parameters: [{ in: "path", name: "id", required: true, schema: { ...string, format: "uuid" } }], requestBody: body(object({ result: { enum: ["unreviewed", "pass", "issues"] }, note: { ...string, maxLength: 500 } })), responses },
+  },
+  "/jobs/{id}/efficiency": {
+    get: {
+      operationId: "jobEfficiency",
+      description: "Historical job and reported per-agent/stage input, output, cache and prompt-size metrics with review-process counts. Missing CLI usage remains unknown.",
+      parameters: [{ in: "path", name: "id", required: true, schema: { ...string, format: "uuid" } }],
+      responses: { ...responses, 200: { description: "Job, usage rows and review-process counts", content: json(object({ job: { type: "object" }, usage: { type: "array", items: { type: "object" } }, review_process: { type: "object" } })) } },
     },
   },
   "/jobs/{id}/cancel": {

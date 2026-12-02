@@ -152,7 +152,9 @@ export function AgentAccounts({
       ),
     );
     const numbered = provider === "claude";
-    const base = numbered ? agentName(provider) : account.display_name ?? accountLabel;
+    const base = numbered
+      ? agentName(provider)
+      : (account.display_name ?? accountLabel);
     let index = numbered ? profiles.length + 2 : 1;
     let label = numbered ? `${base} ${index}` : base;
     while (labels.has(label.toLowerCase())) {
@@ -331,6 +333,13 @@ export function AgentAccounts({
                             ),
                             coder:
                               value.coder === profile.name ? null : value.coder,
+                            execution_mode:
+                              value.coder === profile.name
+                                ? "review"
+                                : value.execution_mode,
+                            workers: (value.workers || []).filter(
+                              (a) => a !== profile.name,
+                            ),
                             reviewers: value.reviewers.filter(
                               (reviewer) => reviewer !== profile.name,
                             ),

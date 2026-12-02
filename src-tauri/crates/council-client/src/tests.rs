@@ -40,6 +40,10 @@ fn routes_never_expose_administration_or_arbitrary_urls() {
         assert!(!allowed("GET", bad));
     }
     assert!(allowed("POST", "/jobs/fixture-123/cancel"));
+    assert!(allowed("POST", "/files/list"));
+    assert!(allowed("POST", "/files/fingerprint"));
+    assert!(!allowed("GET", "/files/list"));
+    assert!(!allowed("GET", "/files/fingerprint"));
     assert!(!allowed("DELETE", "/jobs"));
 }
 #[test]

@@ -77,3 +77,48 @@ it("keeps a clarification distinct from a finished review workflow", () => {
   expect(progress.stage).toBe("question");
   expect(progress.steps).toEqual(["work", "question"]);
 });
+
+it("retains delegation assignments and counts repeated worker tasks independently", () => {
+  const entries = compactActivity([
+    event(1, "workflow", "", "plan", "plan", { participants: ["claude"] }),
+    event(2, "delegation_plan", "claude", "Two tasks", "plan", {
+      summary: "Two tasks",
+      tasks: [{ agent: "grok" }, { agent: "grok" }],
+    }),
+    event(3, "workflow", "", "delegate:1", "delegate:1", {
+      participants: ["grok"],
+    }),
+    event(4, "phase", "grok", "Done", "delegate:1"),
+    event(5, "workflow", "", "delegate:2", "delegate:2", {
+      participants: ["grok"],
+    }),
+    event(6, "phase", "grok", "Working", "delegate:2"),
+    ...Array.from({ length: 220 }, (_, i) =>
+      event(i + 7, "tool", "grok", "Read", "delegate:2"),
+    ),
+  ]);
+  expect(entries.some((e) => e.kind === "delegation_plan")).toBe(true);
+  const flow = workflowProgress(job, entries, settings);
+  expect(flow.completed).toBe(0);
+  expect(flow.stage).toBe("delegate:2");
+  expect(flow.steps).toContain("integration");
+  expect(flow.steps).not.toContain("work");
+  expect(flow.steps.indexOf("delegate:1")).toBeLessThan(
+    flow.steps.indexOf("delegate:2"),
+  );
+});
+
+it("counts merged tasks separately from completed CLIs during parallel delegation", () => {
+  const entries = [
+    event(1, "delegation_plan", "claude", "Independent work", "plan", {tasks: [{agent:"grok"}, {agent:"codex"}, {agent:"grok"}]}),
+    event(2, "workflow", "", "delegation", "delegation", {participants:["grok", "codex", "grok"]}),
+    event(3, "phase", "grok", "Done", "delegate:1"),
+    event(4, "phase", "codex", "Awaiting merge", "delegate:2"),
+    event(5, "phase", "grok", "Working", "delegate:3"),
+  ];
+  const flow = workflowProgress(job, entries, settings);
+  expect(flow.stage).toBe("delegation");
+  expect(flow.completed).toBe(1);
+  expect(flow.members).toHaveLength(3);
+  expect(flow.steps).toEqual(["delegation", "integration", "review", "discussion", "report"]);
+});

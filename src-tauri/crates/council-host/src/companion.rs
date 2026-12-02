@@ -152,7 +152,7 @@ fn draft_key(device: &Device) -> String {
 }
 fn grant(device: &Device) -> Value {
     json!({"id":device.id,"name":device.name,"folder":device.settings.folder,"coder":device.settings.coder,
-        "reviewers":device.settings.reviewers,"allow_work":device.allow_work,"created":device.created,
+        "reviewers":device.settings.reviewers,"workers":device.settings.workers,"execution_mode":device.settings.execution_mode,"allow_work":device.allow_work,"created":device.created,
         "expires":device.expires,"protocol":"companion-v1"})
 }
 fn effective(device: &Device, engine: &Engine) -> Settings {
@@ -284,6 +284,8 @@ impl Companion {
             .route("/companion/v1/jobs/{id}/cancel", post(cancel))
             .route("/companion/v1/events", get(events))
             .route("/companion/v1/files/read", post(read_file))
+            .route("/companion/v1/files/list", post(list_files))
+            .route("/companion/v1/files/fingerprint", post(file_fingerprint))
             .route("/companion/v1/usage/refresh", post(refresh))
             .route("/companion/v1/logout", post(logout))
             .fallback(static_file)
@@ -407,7 +409,9 @@ pub async fn invite(State(s): State<Server>, Json(input): Json<Invite>) -> Reply
     let mut settings = s.engine.settings.lock().unwrap().clone();
     settings.draft.clear();
     settings.agent_profiles.retain(|profile| {
-        settings.coder.as_ref() == Some(&profile.name) || settings.reviewers.contains(&profile.name)
+        settings.coder.as_ref() == Some(&profile.name)
+            || settings.reviewers.contains(&profile.name)
+            || settings.workers.contains(&profile.name)
     });
     settings.validate()?;
     let mut m = s.companion.state.lock().unwrap();
@@ -599,6 +603,8 @@ async fn snapshot(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply 
 #[serde(deny_unknown_fields)]
 struct Draft {
     text: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn draft(
     State(c): State<Arc<Companion>>,
@@ -606,12 +612,12 @@ async fn draft(
     Json(input): Json<Draft>,
 ) -> Reply {
     let device = c.device(&headers)?;
-    if input.text.len() > 64000 {
-        return Err(fail(StatusCode::BAD_REQUEST, "Draft is too long."));
-    }
-    c.engine
-        .store
-        .put(&draft_key(&device), &json!(input.text))?;
+    let saved = crate::files::SavedDraft {
+        text: input.text,
+        attachments: input.attachments,
+    };
+    saved.validate()?;
+    c.engine.store.put(&draft_key(&device), &json!(saved))?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -619,6 +625,8 @@ async fn draft(
 struct Start {
     request: String,
     request_id: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn start(
     State(c): State<Arc<Companion>>,
@@ -645,6 +653,9 @@ async fn start(
         format!("phone:{}:{}", device.id, input.request_id),
         settings,
         Some(&draft_key(&device)),
+        &input.attachments,
+        crate::model::EvidenceMode::Compact,
+        false,
     )?;
     Ok(Json(json!(job)))
 }
@@ -693,6 +704,54 @@ async fn read_file(
     .await
     .map_err(anyhow::Error::from)??;
     Ok(Json(json!(preview)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    query: String,
+}
+async fn list_files(
+    State(c): State<Arc<Companion>>,
+    headers: HeaderMap,
+    Json(input): Json<FileQuery>,
+) -> Reply {
+    let device = c.device(&headers)?;
+    let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
+    profiles.extend(device.settings.agent_profiles);
+    let listing = tokio::task::spawn_blocking(move || {
+        crate::files::list(
+            &device.settings.folder,
+            &profiles,
+            &input.path,
+            &input.query,
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!(listing)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedFile {
+    path: String,
+}
+async fn file_fingerprint(
+    State(c): State<Arc<Companion>>,
+    headers: HeaderMap,
+    Json(input): Json<SelectedFile>,
+) -> Reply {
+    let device = c.device(&headers)?;
+    let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
+    profiles.extend(device.settings.agent_profiles);
+    let fingerprint = tokio::task::spawn_blocking(move || {
+        crate::files::selection_fingerprint(&device.settings.folder, &profiles, &input.path)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"fingerprint":fingerprint})))
 }
 async fn refresh(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
     let device = c.device(&headers)?;
