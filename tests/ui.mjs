@@ -7,6 +7,7 @@ import {
   copyFileSync,
   existsSync,
   readFileSync,
+  realpathSync,
   rmSync,
   rmdirSync,
 } from "node:fs";
@@ -886,8 +887,11 @@ try {
   page.once("dialog", (dialog) => dialog.accept(replacement));
   await page.locator(".breadcrumb").click();
   await expect
-    .poll(async () => (await req("/state")).settings.folder)
-    .toBe(replacement);
+    .poll(async () => {
+      const folder = (await req("/state")).settings.folder;
+      return existsSync(folder) ? realpathSync.native(folder).toLowerCase() : null;
+    })
+    .toBe(realpathSync.native(replacement).toLowerCase());
   await expect(page.locator(".project-unavailable")).toHaveCount(0);
   await expect(page.locator(".error-banner")).toHaveCount(0);
   await expect(recoveryInput).toHaveValue("");
