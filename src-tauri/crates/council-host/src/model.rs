@@ -238,9 +238,15 @@ pub fn draft_storage_key(folder: &str) -> anyhow::Result<String> {
                     .any(|p| matches!(p, std::path::Component::ParentDir)),
                 "Invalid draft folder."
             );
-            Path::new(folder)
-                .components()
-                .collect::<PathBuf>()
+            let normalized = Path::new(folder).components().collect::<PathBuf>();
+            let mut parent = normalized.as_path();
+            while !parent.exists() {
+                parent = parent
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid draft folder."))?;
+            }
+            Path::new(&canonical(&parent.to_string_lossy())?)
+                .join(normalized.strip_prefix(parent)?)
                 .to_string_lossy()
                 .into_owned()
         }
@@ -265,6 +271,22 @@ mod tests {
         assert_eq!(draft_storage_key(&folder).unwrap(), key);
         assert!(draft_storage_key("relative/project").is_err());
         assert!(draft_storage_key(&format!("{folder}/../missing")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn draft_identity_survives_removal_through_symlinked_parent() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let actual = root.join("actual");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(actual.join("project")).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        let project = alias.join("project");
+        let key = draft_storage_key(project.to_str().unwrap()).unwrap();
+        std::fs::remove_dir(actual.join("project")).unwrap();
+        assert_eq!(draft_storage_key(project.to_str().unwrap()).unwrap(), key);
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::remove_dir(&actual).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
     #[test]
     fn delegation_roles_and_legacy_defaults_are_validated() {
