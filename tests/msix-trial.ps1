@@ -106,6 +106,15 @@ function Close-TrialWindow($Gui) {
     Assert-Trial ($Gui.WaitForExit(10000)) 'Packaged GUI did not close.'
 }
 
+function Stop-TrialHost($Runtime, $Package) {
+    $hostProcess = Get-Process -Id $Runtime.pid -ErrorAction Stop
+    $hostProcess.Kill()
+    Assert-Trial ($hostProcess.WaitForExit(10000)) 'Packaged host did not exit.'
+    $null = Wait-Trial 'packaged process release' {
+        if (!(Find-TrialProcesses $Package)) { $true }
+    }
+}
+
 $pkg = $null
 $data = $null
 try {
@@ -183,7 +192,7 @@ try {
     $null = Invoke-TrialApi $runtime '/draft' 'Put' @{ folder = $project; text = 'MSIX upgrade draft' }
     $before = Invoke-TrialApi $runtime '/state'
     Close-TrialWindow $gui
-    Stop-Process -Id $runtime.pid
+    Stop-TrialHost $runtime $pkg
     $pkg = Install-Trial '0.0.2.0'
     Assert-Trial ($pkg.PackageFamilyName -eq $family) 'Upgrade unexpectedly changed the package family.'
     $gui = Start-Trial $pkg
@@ -194,7 +203,7 @@ try {
     Write-Host 'PASS idle MSIX version upgrade preserved the project, draft, history and job state'
 
     Close-TrialWindow $gui
-    Stop-Process -Id $runtime.pid
+    Stop-TrialHost $runtime $pkg
     Remove-AppxPackage -Package $pkg.PackageFullName
     Assert-Trial (!(Get-AppxPackage -Name $identity)) 'Trial package remains registered after removal.'
     Assert-Trial ((Get-Content -Raw -LiteralPath (Join-Path $project 'fixture-implementation.txt')) -eq 'corrected') 'Uninstall altered the external project.'
