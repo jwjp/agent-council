@@ -31,7 +31,7 @@ A plain `cargo build` is for development with Vite running. It can overwrite the
 
 ## Distribution channel and signing providers
 
-Microsoft Store MSIX is a separate distribution channel. Microsoft provides package signing after certification. Store-listed MSI/EXE installers still need publisher signing. The public `3.2.0.0` installation and Windows package update channel were verified on 2026-11-13. On 2026-11-18, the owner completed the Store flight update to `3.2.1.0` and reported retained data and Korean preference. Read-only inspection confirmed the package family, Store signature and EXE hash matching beta.4. Active-job servicing remains unverified. See [Store distribution and trial evidence](STORE_DISTRIBUTION.md).
+Microsoft Store MSIX is a separate distribution channel. Microsoft provides package signing after certification. Store-listed MSI/EXE installers still need publisher signing. Partner Center reports Submission 3 with `3.2.2.0` x64 package published on 2026-12-03; consumer acquisition and the Store-signed payload hash have not been checked. The earlier `3.2.1.0` flight update retained data and Korean preference according to the owner, with package family, Store signature and EXE hash verified read-only. Active-job servicing remains unverified. See [Store distribution and trial evidence](STORE_DISTRIBUTION.md).
 
 The following third-party provider conditions were last checked on 2026-11-06.
 
