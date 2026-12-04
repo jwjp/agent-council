@@ -26,7 +26,7 @@ Fixed on 2026-12-04 (uncommitted on `feat/native-companion`, after baseline `f02
 | # | Risk | Location | Failure scenario | Evidence |
 |---|---|---|---|---|
 | R4 | No schema version | `council-host/src/store.rs` | Schema is still `CREATE TABLE IF NOT EXISTS` without `user_version`. Rows are JSON `value` blobs, so added fields need no column migration, but a future table/index change has no versioned upgrade path. Event growth is now bounded by retention; messages and jobs are kept. | Verified 2026-12-04 |
-| R7 | Antigravity and Cursor prompts are command-line arguments | `process.rs` `launch_args` | Grok now switches to `--prompt-file` above 8 KB (flag confirmed in local `grok --help`, no model call). Antigravity's stdin mode needs an NDJSON message format that was not verified. Installed Cursor Agent 2026.11.22 (`%LOCALAPPDATA%\cursor-agent`, resolved through `cursor-agent.cmd` to its bundled `node.exe`) documents no stdin or prompt-file input; its print mode reads only the argv prompt and exits with "No prompt provided for print mode" when it is empty (read from the installed bundle, no model call). An undocumented `--conversation-history-file` option exists but its format is unverified. Both still take argv: oversized prompts now fail early with a clear message instead of a spawn error, but cannot run. | Verified; real-CLI `--prompt-file` run not performed |
+| R7 | Cursor Agent prompts are command-line arguments | `process.rs` `launch_args` | Grok switches to `--prompt-file` above 8 KB (flag in local `grok --help`; no real long run). Antigravity now omits `--print` and writes the prompt to stdin when it would exceed the command-line limit: verified on 2026-12-04 with agy 1.5.24, a short stdin prompt and a 37,275-character Korean prompt in plan mode, both delivered intact with unchanged stream-json output. Installed Cursor Agent 2026.11.22 documents no stdin or prompt-file input and its print mode reads only the argv prompt (bundle inspected, no model call); an undocumented `--conversation-history-file` has an unverified format. Oversized Cursor prompts fail early with a clear message and cannot run. | Verified |
 
 ## Security and boundary observations
 
@@ -48,5 +48,5 @@ Checked and found sound in an earlier pass: Markdown does not render raw HTML an
 ## Suggested order (if the owner chooses to address them)
 
 1. R4 (schema `user_version`) before any table or index shape change.
-2. R7 for Antigravity/Cursor once a stdin or prompt-file mode is verified against the real CLIs.
+2. R7 for Cursor Agent if a future version documents stdin or prompt-file input.
 3. The maintainability items as their areas are touched.

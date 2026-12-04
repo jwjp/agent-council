@@ -294,14 +294,18 @@ impl Drop for PromptFile {
     }
 }
 
-/// Final argument list plus any prompt file that must outlive the process.
-fn launch_args(
-    name: &str,
-    prompt: &str,
-    implement: bool,
-    full: bool,
-) -> Result<(Vec<String>, Option<PromptFile>)> {
+/// How a CLI receives its prompt for one launch.
+struct Launch {
+    args: Vec<String>,
+    /// Prompt file that must outlive the process (Grok `--prompt-file`).
+    file: Option<PromptFile>,
+    /// Write the prompt to stdin instead of passing it as an argument.
+    stdin: bool,
+}
+
+fn launch_args(name: &str, prompt: &str, implement: bool, full: bool) -> Result<Launch> {
     let mut list = args(name, prompt, implement, full);
+    let stdin = ["codex", "claude", "gemini"].contains(&name);
     if name == "grok" && prompt.len() > GROK_FILE_PROMPT {
         let file = PromptFile::write(prompt)?;
         anyhow::ensure!(
@@ -311,17 +315,39 @@ fn launch_args(
         list.truncate(list.len() - 2);
         list.push("--prompt-file".into());
         list.push(file.0.to_string_lossy().into_owned());
-        return Ok((list, Some(file)));
+        return Ok(Launch {
+            args: list,
+            file: Some(file),
+            stdin,
+        });
     }
-    if ["agy", "agent"].contains(&name) {
+    if name == "agy" && !argv_prompt_fits(prompt) {
+        // Without `--print`, Antigravity reads the prompt from piped stdin and keeps
+        // the same stream-json output (verified with agy 1.5.24, 2026-12-04).
+        anyhow::ensure!(
+            list.len() >= 2 && list[list.len() - 2] == "--print",
+            "Unexpected Antigravity arguments."
+        );
+        list.truncate(list.len() - 2);
+        return Ok(Launch {
+            args: list,
+            file: None,
+            stdin: true,
+        });
+    }
+    // Cursor Agent 2026.11.22 accepts a print-mode prompt only as an argument.
+    if name == "agent" {
         anyhow::ensure!(
             argv_prompt_fits(prompt),
-            "The request and its context ({} characters) are too long to pass to {} on the command line. Shorten the request or selected files, or use a different agent for this role.",
-            prompt.chars().count(),
-            if name == "agy" { "Antigravity" } else { "Cursor Agent" }
+            "The request and its context ({} characters) are too long to pass to Cursor Agent on the command line. Shorten the request or selected files, or use a different agent for this role.",
+            prompt.chars().count()
         );
     }
-    Ok((list, None))
+    Ok(Launch {
+        args: list,
+        file: None,
+        stdin,
+    })
 }
 
 pub fn args(name: &str, prompt: &str, implement: bool, full: bool) -> Vec<String> {
@@ -696,8 +722,8 @@ where
         );
         configure_profile(&mut command, name, config_dir);
     }
-    let (arguments, _prompt_file) = launch_args(name, prompt, implement, full)?;
-    command.args(arguments);
+    let launch = launch_args(name, prompt, implement, full)?;
+    command.args(&launch.args);
     hidden(&mut command);
     #[cfg(unix)]
     command.process_group(0);
@@ -707,7 +733,7 @@ where
     #[cfg(unix)]
     let _guard = ProcessGroup(child.id().context("Process ID missing")? as i32);
     let mut input = child.stdin.take().unwrap();
-    let source = if ["codex", "claude", "gemini"].contains(&name) {
+    let source = if launch.stdin {
         prompt.to_owned()
     } else {
         String::new()
@@ -1026,10 +1052,12 @@ mod tests {
     }
     #[test]
     fn oversized_argv_prompts_use_a_file_or_fail_clearly() {
-        let (small, file) = launch_args("grok", "hello", false, false).unwrap();
-        assert!(file.is_none() && small.last().unwrap() == "hello");
+        let small = launch_args("grok", "hello", false, false).unwrap();
+        assert!(small.file.is_none() && !small.stdin && small.args.last().unwrap() == "hello");
         let large = "x".repeat(GROK_FILE_PROMPT + 1);
-        let (list, file) = launch_args("grok", &large, false, false).unwrap();
+        let Launch {
+            args: list, file, ..
+        } = launch_args("grok", &large, false, false).unwrap();
         let file = file.unwrap();
         assert_eq!(list[list.len() - 2], "--prompt-file");
         assert!(!list.iter().any(|a| a == "--single" || a == &large));
@@ -1038,11 +1066,17 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         let huge = "y".repeat(200_000);
-        for name in ["agy", "agent"] {
-            let error = launch_args(name, &huge, false, false).err().unwrap();
-            assert!(error.to_string().contains("too long"));
+        let error = launch_args("agent", &huge, false, false).err().unwrap();
+        assert!(error.to_string().contains("too long"));
+        for full in [false, true] {
+            let agy = launch_args("agy", &huge, false, full).unwrap();
+            assert!(agy.stdin && !agy.args.iter().any(|a| a == "--print" || a == &huge));
+            assert!(agy.args.contains(&"stream-json".to_string()));
         }
-        assert!(launch_args("codex", &huge, false, false).is_ok());
+        let short = launch_args("agy", "hello", false, false).unwrap();
+        assert!(!short.stdin && short.args.ends_with(&["--print".into(), "hello".into()]));
+        let codex = launch_args("codex", &huge, false, false).unwrap();
+        assert!(codex.stdin && !codex.args.contains(&huge));
     }
     #[test]
     fn claude_cache_is_counted_once() {
