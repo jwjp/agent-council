@@ -83,8 +83,19 @@ pub fn router(s: Server) -> Router {
         )
         .route("/v1/draft", axum::routing::put(draft))
         .route("/v1/files/read", axum::routing::post(read_file))
+        .route(
+            "/v1/files/fingerprint",
+            axum::routing::post(file_fingerprint),
+        )
+        .route("/v1/files/list", get(list_files))
         .route("/v1/jobs", axum::routing::post(start))
         .route("/v1/jobs/{id}/changes", get(job_changes))
+        .route("/v1/jobs/efficiency", get(recent_efficiency))
+        .route("/v1/jobs/{id}/efficiency", get(job_efficiency))
+        .route(
+            "/v1/jobs/{id}/assessment",
+            axum::routing::put(job_assessment),
+        )
         .route("/v1/jobs/{id}/cancel", axum::routing::post(cancel))
         .route("/v1/events", get(events))
         .route("/v1/usage/refresh", axum::routing::post(refresh))
@@ -134,6 +145,80 @@ async fn job_changes(
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid job ID.".into()))?;
     let changes = s.engine.store.get(&format!("changes:{id}"))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(changes)).into_response())
+}
+async fn job_efficiency(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid job ID.".into()))?;
+    let job = s
+        .engine
+        .store
+        .job_by_id(&id.to_string())?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Job not found.".into()))?;
+    let usage = s.engine.store.job_usage(&job.id)?;
+    let quality = s.engine.store.job_quality(&job.id)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"job":job,"usage":usage,"review_process":quality})),
+    )
+        .into_response())
+}
+async fn recent_efficiency(State(s): State<Server>) -> ApiResult {
+    use sha2::{Digest, Sha256};
+    let folder = s.engine.settings.lock().unwrap().folder.clone();
+    let jobs = s.engine.store.recent_jobs(&folder, 20)?;
+    let mut rows = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let usage = s.engine.store.job_usage(&job.id)?;
+        let quality = s.engine.store.job_quality(&job.id)?;
+        let changes = s.engine.store.get(&format!("changes:{}", job.id))?;
+        let assessment = s.engine.store.get(&format!("assessment:{}", job.id))?;
+        let request_hash = format!("{:x}", Sha256::digest(job.request.as_bytes()));
+        let request_excerpt: String = job.request.chars().take(160).collect();
+        rows.push(json!({"id":job.id,"time":job.time,"status":job.status,"evidence_mode":job.evidence_mode,"fresh_context":job.fresh_context,"setup_hash":job.setup_hash,"baseline_hash":job.baseline_hash,"baseline_skipped":job.baseline_skipped,"request_excerpt":request_excerpt,"request_hash":request_hash,"usage":usage,"review_process":quality,"change_count":changes.as_ref().and_then(|v|v["files"].as_array()).map(|v|v.len()),"assessment":assessment}));
+    }
+    Ok(Json(json!(rows)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assessment {
+    result: String,
+    #[serde(default)]
+    note: String,
+}
+async fn job_assessment(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Json(input): Json<Assessment>,
+) -> ApiResult {
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid job ID.".into()))?;
+    let job = s
+        .engine
+        .store
+        .job_by_id(&id.to_string())?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Job not found.".into()))?;
+    let folder = s.engine.settings.lock().unwrap().folder.clone();
+    if crate::model::folder_key(&job.folder) != crate::model::folder_key(&folder) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Select the job's project first.".into(),
+        ));
+    }
+    if !matches!(input.result.as_str(), "unreviewed" | "pass" | "issues") || input.note.len() > 500
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Invalid assessment".into(),
+        ));
+    }
+    s.engine.store.put(
+        &format!("assessment:{}", job.id),
+        &json!({"result":input.result,"note":input.note}),
+    )?;
+    Ok(Json(json!({"ok":true})))
 }
 async fn settings(State(s): State<Server>, Json(config): Json<Settings>) -> ApiResult {
     s.engine.save_settings(config)?;
@@ -199,23 +284,36 @@ async fn maintenance(State(s): State<Server>, Json(input): Json<Maintenance>) ->
 struct Draft {
     folder: String,
     text: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn draft(State(s): State<Server>, Json(draft): Json<Draft>) -> ApiResult {
-    if draft.text.len() > 64000 {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Draft is too long".into(),
-        ));
-    }
-    s.engine.store.put(
-        &format!("draft:{}", folder_key(&canonical(&draft.folder)?)),
-        &json!(draft.text),
-    )?;
+    let saved = crate::files::SavedDraft {
+        text: draft.text,
+        attachments: draft.attachments,
+    };
+    saved.validate()?;
+    s.engine
+        .store
+        .put(&draft_storage_key(&draft.folder)?, &json!(saved))?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
 struct FileLink {
     target: String,
+}
+#[derive(Deserialize)]
+struct SelectedFile {
+    path: String,
+}
+async fn file_fingerprint(State(s): State<Server>, Json(input): Json<SelectedFile>) -> ApiResult {
+    let settings = s.engine.settings.lock().unwrap().clone();
+    let fingerprint = tokio::task::spawn_blocking(move || {
+        crate::files::selection_fingerprint(&settings.folder, &settings.agent_profiles, &input.path)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"fingerprint":fingerprint})))
 }
 async fn read_file(State(s): State<Server>, Json(link): Json<FileLink>) -> ApiResult {
     let settings = s.engine.settings.lock().unwrap().clone();
@@ -232,14 +330,48 @@ async fn read_file(State(s): State<Server>, Json(link): Json<FileLink>) -> ApiRe
     Ok(Json(json!(preview)))
 }
 #[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    query: String,
+}
+async fn list_files(
+    State(s): State<Server>,
+    axum::extract::Query(input): axum::extract::Query<FileQuery>,
+) -> ApiResult {
+    let settings = s.engine.settings.lock().unwrap().clone();
+    let listing = tokio::task::spawn_blocking(move || {
+        crate::files::list(
+            &settings.folder,
+            &settings.agent_profiles,
+            &input.path,
+            &input.query,
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!(listing)))
+}
+#[derive(Deserialize)]
 struct Start {
     request: String,
     request_id: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
+    #[serde(default)]
+    evidence_mode: crate::model::EvidenceMode,
+    #[serde(default)]
+    fresh_context: bool,
 }
 async fn start(State(s): State<Server>, Json(input): Json<Start>) -> ApiResult {
-    Ok(Json(json!(s
-        .engine
-        .start(input.request, input.request_id)?)))
+    Ok(Json(json!(s.engine.start(
+        input.request,
+        input.request_id,
+        &input.attachments,
+        input.evidence_mode,
+        input.fresh_context,
+    )?)))
 }
 async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> ApiResult {
     s.engine.cancel(&id)?;

@@ -90,6 +90,8 @@ export default defineConfig({
     },
   ],
   clearScreen: false,
+  // Generated/test workspaces contain unrelated HTML; scan only the app entries.
+  optimizeDeps: { entries: ["index.html", "companion/index.html"] },
   server: { port: 1420, strictPort: true },
   build: {
     outDir: "web-dist",

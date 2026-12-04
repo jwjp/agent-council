@@ -152,20 +152,33 @@ fn draft_key(device: &Device) -> String {
 }
 fn grant(device: &Device) -> Value {
     json!({"id":device.id,"name":device.name,"folder":device.settings.folder,"coder":device.settings.coder,
-        "reviewers":device.settings.reviewers,"allow_work":device.allow_work,"created":device.created,
+        "reviewers":device.settings.reviewers,"workers":device.settings.workers,"execution_mode":device.settings.execution_mode,"allow_work":device.allow_work,"created":device.created,
         "expires":device.expires,"protocol":"companion-v1"})
 }
 fn effective(device: &Device, engine: &Engine) -> Settings {
-    let mut settings = device.settings.clone();
-    let current = engine.settings.lock().unwrap().permissions.clone();
+    let host = engine.settings.lock().unwrap();
+    cap_grant(&device.settings, &host.permissions, &host.references)
+}
+/// A device keeps what it was granted at pairing, but never more than the host allows now:
+/// a lower host permission policy applies, and a reference folder the host has since
+/// removed is no longer readable or sent to agents.
+fn cap_grant(granted: &Settings, permissions: &str, references: &[String]) -> Settings {
+    let mut settings = granted.clone();
     let rank = |s: &str| match s {
         "all" => 2,
         "coder" => 1,
         _ => 0,
     };
-    if rank(&current) < rank(&settings.permissions) {
-        settings.permissions = current;
+    if rank(permissions) < rank(&settings.permissions) {
+        settings.permissions = permissions.to_owned();
     }
+    let current = references
+        .iter()
+        .map(|r| crate::model::folder_key(r))
+        .collect::<Vec<_>>();
+    settings
+        .references
+        .retain(|r| current.contains(&crate::model::folder_key(r)));
     settings
 }
 impl Companion {
@@ -284,6 +297,8 @@ impl Companion {
             .route("/companion/v1/jobs/{id}/cancel", post(cancel))
             .route("/companion/v1/events", get(events))
             .route("/companion/v1/files/read", post(read_file))
+            .route("/companion/v1/files/list", post(list_files))
+            .route("/companion/v1/files/fingerprint", post(file_fingerprint))
             .route("/companion/v1/usage/refresh", post(refresh))
             .route("/companion/v1/logout", post(logout))
             .fallback(static_file)
@@ -407,7 +422,9 @@ pub async fn invite(State(s): State<Server>, Json(input): Json<Invite>) -> Reply
     let mut settings = s.engine.settings.lock().unwrap().clone();
     settings.draft.clear();
     settings.agent_profiles.retain(|profile| {
-        settings.coder.as_ref() == Some(&profile.name) || settings.reviewers.contains(&profile.name)
+        settings.coder.as_ref() == Some(&profile.name)
+            || settings.reviewers.contains(&profile.name)
+            || settings.workers.contains(&profile.name)
     });
     settings.validate()?;
     let mut m = s.companion.state.lock().unwrap();
@@ -599,6 +616,8 @@ async fn snapshot(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply 
 #[serde(deny_unknown_fields)]
 struct Draft {
     text: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn draft(
     State(c): State<Arc<Companion>>,
@@ -606,12 +625,12 @@ async fn draft(
     Json(input): Json<Draft>,
 ) -> Reply {
     let device = c.device(&headers)?;
-    if input.text.len() > 64000 {
-        return Err(fail(StatusCode::BAD_REQUEST, "Draft is too long."));
-    }
-    c.engine
-        .store
-        .put(&draft_key(&device), &json!(input.text))?;
+    let saved = crate::files::SavedDraft {
+        text: input.text,
+        attachments: input.attachments,
+    };
+    saved.validate()?;
+    c.engine.store.put(&draft_key(&device), &json!(saved))?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -619,6 +638,8 @@ async fn draft(
 struct Start {
     request: String,
     request_id: String,
+    #[serde(default)]
+    attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn start(
     State(c): State<Arc<Companion>>,
@@ -645,6 +666,9 @@ async fn start(
         format!("phone:{}:{}", device.id, input.request_id),
         settings,
         Some(&draft_key(&device)),
+        &input.attachments,
+        crate::model::EvidenceMode::Compact,
+        false,
     )?;
     Ok(Json(json!(job)))
 }
@@ -681,11 +705,12 @@ async fn read_file(
 ) -> Reply {
     let device = c.device(&headers)?;
     let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
-    profiles.extend(device.settings.agent_profiles);
+    profiles.extend(device.settings.agent_profiles.clone());
+    let granted = effective(&device, &c.engine);
     let preview = tokio::task::spawn_blocking(move || {
         crate::files::read(
-            &device.settings.folder,
-            &device.settings.references,
+            &granted.folder,
+            &granted.references,
             &profiles,
             &input.target,
         )
@@ -693,6 +718,54 @@ async fn read_file(
     .await
     .map_err(anyhow::Error::from)??;
     Ok(Json(json!(preview)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    query: String,
+}
+async fn list_files(
+    State(c): State<Arc<Companion>>,
+    headers: HeaderMap,
+    Json(input): Json<FileQuery>,
+) -> Reply {
+    let device = c.device(&headers)?;
+    let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
+    profiles.extend(device.settings.agent_profiles);
+    let listing = tokio::task::spawn_blocking(move || {
+        crate::files::list(
+            &device.settings.folder,
+            &profiles,
+            &input.path,
+            &input.query,
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!(listing)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedFile {
+    path: String,
+}
+async fn file_fingerprint(
+    State(c): State<Arc<Companion>>,
+    headers: HeaderMap,
+    Json(input): Json<SelectedFile>,
+) -> Reply {
+    let device = c.device(&headers)?;
+    let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
+    profiles.extend(device.settings.agent_profiles);
+    let fingerprint = tokio::task::spawn_blocking(move || {
+        crate::files::selection_fingerprint(&device.settings.folder, &profiles, &input.path)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"fingerprint":fingerprint})))
 }
 async fn refresh(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
     let device = c.device(&headers)?;
@@ -841,6 +914,25 @@ mod tests {
         assert!(p.can_complete("pending", 99));
         assert!(!p.can_complete("wrong", 99));
         assert!(!p.can_complete("pending", 100));
+    }
+    #[test]
+    fn device_grant_follows_host_reductions_without_widening() {
+        let mut granted = Settings::default();
+        granted.permissions = "all".into();
+        granted.references = vec!["C:\\Docs".into(), "C:\\Specs".into()];
+        let capped = cap_grant(&granted, "coder", &["c:/docs".into(), "C:\\New".into()]);
+        assert_eq!(capped.permissions, "coder");
+        // On Windows folder keys ignore case and separators; elsewhere paths are exact.
+        let kept = if cfg!(windows) {
+            vec!["C:\\Docs".to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(capped.references, kept);
+        granted.permissions = "standard".into();
+        let capped = cap_grant(&granted, "all", &granted.references.clone());
+        assert_eq!(capped.permissions, "standard");
+        assert_eq!(capped.references, granted.references);
     }
     #[test]
     fn origins_cannot_downgrade_remote_transport_or_hide_credentials() {

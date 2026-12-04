@@ -128,3 +128,29 @@
     transition: none;
   }
 }
+.delegation-plan {
+  max-height: 220px;
+  overflow: auto;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  font-size: 12px;
+}
+.delegation-plan summary {
+  cursor: pointer;
+}
+.delegation-plan p {
+  margin: 7px 0;
+  overflow-wrap: anywhere;
+}
+.delegation-plan ol {
+  display: grid;
+  gap: 10px;
+  padding-left: 20px;
+}
+.delegation-plan li {
+  display: list-item;
+}
+.delegation-plan small {
+  overflow-wrap: anywhere;
+}

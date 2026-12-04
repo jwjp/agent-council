@@ -16,6 +16,17 @@ it("recovers only the current device's temporary unsent draft", () => {
   expect(new CompanionDraft("other", storage).text).toBe("");
   expect(storage.getItem(DRAFT_KEY)).toBeNull();
 });
+it("keeps selected file fingerprints with a recovered draft and pending request", () => {
+  const storage = memory();
+  const draft = new CompanionDraft("one", storage);
+  draft.setAttachment("main.rs", "sha256:before");
+  draft.edit("Inspect @{main.rs}");
+  const recovered = new CompanionDraft("one", storage);
+  expect(recovered.selectedAttachments()).toEqual([{ path: "main.rs", fingerprint: "sha256:before" }]);
+  expect(recovered.prepare("file-request").attachments).toEqual([{ path: "main.rs", fingerprint: "sha256:before" }]);
+  recovered.edit("No file");
+  expect(recovered.selectedAttachments()).toEqual([]);
+});
 it("preserves input across old save acknowledgements and snapshots", () => {
   const draft = new CompanionDraft("one", memory());
   draft.edit("A");
@@ -36,6 +47,7 @@ it("reuses the request ID after an ambiguous send/reload and confirms from the h
   expect(restored.prepare("do-not-use")).toEqual({
     request: "Build this",
     request_id: "request-one",
+    attachments: [],
   });
   restored.snapshot("", "phone:one:request-one", restored.revision);
   expect(restored.text).toBe("");

@@ -186,6 +186,28 @@ impl Store {
             .map(|s| Ok(serde_json::from_str(&s)?))
             .collect()
     }
+    pub fn recent_jobs(&self, folder: &str, limit: usize) -> Result<Vec<Job>> {
+        let db = self.0.lock().unwrap();
+        let mut statement =
+            db.prepare("SELECT value FROM jobs WHERE folder=? ORDER BY rowid DESC LIMIT ?")?;
+        let rows = statement
+            .query_map(params![folder_key(folder), limit.min(20) as i64], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|row| Ok(serde_json::from_str(&row)?))
+            .collect()
+    }
+    pub fn job_by_id(&self, id: &str) -> Result<Option<Job>> {
+        let db = self.0.lock().unwrap();
+        let value: Option<String> = db
+            .query_row("SELECT value FROM jobs WHERE id=?", [id], |row| row.get(0))
+            .optional()?;
+        value
+            .map(|text| serde_json::from_str(&text).map_err(Into::into))
+            .transpose()
+    }
     pub fn event(&self, mut e: Event) -> Result<Event> {
         let db = self.0.lock().unwrap();
         db.execute(
@@ -235,6 +257,18 @@ impl Store {
         result.reverse();
         Ok(result)
     }
+    pub fn job_usage(&self, job: &str) -> Result<Vec<Value>> {
+        let db = self.0.lock().unwrap();
+        let mut query = db.prepare("SELECT json_extract(value,'$.agent'), json_extract(value,'$.stage'), SUM(CAST(json_extract(value,'$.data.input_tokens') AS INTEGER)), SUM(CAST(json_extract(value,'$.data.output_tokens') AS INTEGER)), SUM(CAST(json_extract(value,'$.data.uncached_input_tokens') AS INTEGER)), SUM(CAST(json_extract(value,'$.data.cache_read_input_tokens') AS INTEGER)), SUM(CAST(json_extract(value,'$.data.cache_creation_input_tokens') AS INTEGER)), SUM(CAST(json_extract(value,'$.data.prompt_chars') AS INTEGER)) FROM events WHERE json_extract(value,'$.job')=? AND json_extract(value,'$.kind')='usage' GROUP BY 1,2 ORDER BY MIN(id)")?;
+        let rows = query.query_map([job], |row| {
+            Ok(json!({"agent":row.get::<_, String>(0)?,"stage":row.get::<_, String>(1)?,"input_tokens":row.get::<_, i64>(2)?,"output_tokens":row.get::<_, i64>(3)?,"uncached_input_tokens":row.get::<_, Option<i64>>(4)?,"cache_read_input_tokens":row.get::<_, Option<i64>>(5)?,"cache_creation_input_tokens":row.get::<_, Option<i64>>(6)?,"prompt_chars":row.get::<_, Option<i64>>(7)?}))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn job_quality(&self, job: &str) -> Result<Value> {
+        let db = self.0.lock().unwrap();
+        db.query_row("SELECT COALESCE(SUM(CASE WHEN json_extract(value,'$.kind')='review_verdict' AND json_extract(value,'$.text')='pass' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN json_extract(value,'$.kind')='review_verdict' AND json_extract(value,'$.text')='fix_required' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN json_extract(value,'$.kind')='workflow' AND json_extract(value,'$.stage')='refinement' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN json_extract(value,'$.kind')='phase' AND json_extract(value,'$.text')='Failed' THEN 1 ELSE 0 END),0) FROM events WHERE json_extract(value,'$.job')=?", [job], |row| Ok(json!({"review_pass":row.get::<_,i64>(0)?,"review_fix_required":row.get::<_,i64>(1)?,"correction_passes":row.get::<_,i64>(2)?,"failed_calls":row.get::<_,i64>(3)?}))).map_err(Into::into)
+    }
     pub fn snapshot_job_events(&self, job: &str) -> Result<Vec<Event>> {
         let db = self.0.lock().unwrap();
         let mut rows = Vec::new();
@@ -249,7 +283,24 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         );
         let mut activity=db.prepare("SELECT id,value FROM events WHERE json_extract(value,'$.job')=? AND json_extract(value,'$.kind')=? ORDER BY id DESC LIMIT 40")?;
-        for kind in ["workflow", "phase", "tool", "error", "done"] {
+        // Later review/discussion rounds must not erase early delegation task outcomes.
+        let mut tasks = db.prepare("SELECT id,value FROM events WHERE id IN (SELECT MAX(id) FROM events WHERE json_extract(value,'$.job')=? AND json_extract(value,'$.kind')='phase' AND json_extract(value,'$.stage') LIKE 'delegate:%' GROUP BY json_extract(value,'$.stage'))")?;
+        rows.extend(
+            tasks
+                .query_map([job], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        for kind in [
+            "workflow",
+            "delegation_plan",
+            "task_merge",
+            "evidence_request",
+            "phase",
+            "tool",
+            "usage",
+            "error",
+            "done",
+        ] {
             rows.extend(
                 activity
                     .query_map(params![job, kind], |r| {
@@ -259,6 +310,7 @@ impl Store {
             );
         }
         rows.sort_by_key(|(id, _)| *id);
+        rows.dedup_by_key(|(id, _)| *id);
         rows.into_iter()
             .map(|(id, value)| {
                 let mut event: Event = serde_json::from_str(&value)?;
@@ -293,12 +345,73 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn delegation_outcomes_survive_later_rounds_and_restart() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root).unwrap();
+        for index in 0..70 {
+            store
+                .event(Event {
+                    id: 0,
+                    job: "j".into(),
+                    folder: "p".into(),
+                    agent: "grok".into(),
+                    kind: "phase".into(),
+                    text: "Done".into(),
+                    stage: if index == 0 {
+                        "delegate:1".into()
+                    } else {
+                        format!("later:{index}")
+                    },
+                    time: now(),
+                    data: Value::Null,
+                })
+                .unwrap();
+        }
+        store
+            .event(Event {
+                id: 0,
+                job: "j".into(),
+                folder: "p".into(),
+                agent: "grok".into(),
+                kind: "task_merge".into(),
+                text: "Applied 1 changed files".into(),
+                stage: "delegate:1".into(),
+                time: now(),
+                data: json!({"task":1,"changed_files":1}),
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let events = store.snapshot_job_events("j").unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.stage == "delegate:1" && e.text == "Done"));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "task_merge" && e.data["task"] == 1));
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            events.len()
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn snapshot_milestones_survive_verbose_tools() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::open(&root).unwrap();
         for (kind, text, data) in [
             ("workflow", "review", json!({"participants":["codex"]})),
             ("phase", "Done", Value::Null),
+            (
+                "delegation_plan",
+                "Assignments",
+                json!({"tasks":[{"agent":"grok"}]}),
+            ),
         ] {
             store
                 .event(Event {
@@ -331,6 +444,7 @@ mod tests {
         }
         let compact = store.snapshot_job_events("j").unwrap();
         assert_eq!(compact.iter().filter(|e| e.kind == "tool").count(), 40);
+        assert!(compact.iter().any(|e| e.kind == "delegation_plan"));
         assert!(compact
             .iter()
             .any(|e| e.kind == "workflow" && e.data["participants"][0] == "codex"));
@@ -412,6 +526,12 @@ mod tests {
                 id: "a".into(),
                 folder: home(),
                 request: "hello".into(),
+                files: Vec::new(),
+                evidence_mode: crate::model::EvidenceMode::Compact,
+                fresh_context: false,
+                setup_hash: String::new(),
+                baseline_hash: None,
+                baseline_skipped: None,
                 request_id: "req1".into(),
                 status: "running".into(),
                 time: now(),

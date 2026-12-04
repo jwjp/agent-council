@@ -1,4 +1,5 @@
 // Temporary per-tab recovery of input/request IDs, never transport authentication material.
+import type { DraftAttachment } from "./types";
 export const DRAFT_KEY = "council-companion-draft-v1";
 export const DRAFT_LIMIT = 64000;
 const TTL = 24 * 60 * 60 * 1000;
@@ -7,12 +8,14 @@ interface Pending {
   request: string;
   request_id: string;
   revision: number;
+  attachments?: DraftAttachment[];
 }
 interface Backup {
   id: string;
   text: string;
   revision: number;
   pending: Pending | null;
+  attachments?: DraftAttachment[];
   updated: number;
 }
 export function draftFits(text: string) {
@@ -32,6 +35,7 @@ export class CompanionDraft {
   pending: Pending | null = null;
   recovered = false;
   backedUp = false;
+  attachments = new Map<string, string>();
   constructor(
     readonly id: string,
     private storage: DraftStorage | null,
@@ -53,7 +57,9 @@ export class CompanionDraft {
       )
         throw Error("Invalid draft backup");
       const pending = value.pending;
+      const validAttachments = (items: DraftAttachment[] | undefined, source: string) => !items || (Array.isArray(items) && items.length <= 20 && items.every((item) => typeof item.path === "string" && item.path.length <= 1024 && typeof item.fingerprint === "string" && item.fingerprint.length <= 128 && source.includes(`@{${item.path}}`)));
       if (
+        !validAttachments(value.attachments, value.text) ||
         pending &&
         (typeof pending.request !== "string" ||
           !draftFits(pending.request) ||
@@ -61,12 +67,14 @@ export class CompanionDraft {
           !/^[\w-]{1,64}$/.test(pending.request_id) ||
           !Number.isSafeInteger(pending.revision) ||
           pending.revision < 0 ||
-          pending.revision > value.revision)
+          pending.revision > value.revision ||
+          !validAttachments(pending.attachments, pending.request))
       )
         throw Error("Invalid pending request");
       this.text = value.text;
       this.revision = value.revision;
       this.pending = pending ?? null;
+      this.attachments = new Map((value.attachments || []).map((item) => [item.path, item.fingerprint]));
       this.dirty = true;
       this.recovered = true;
       this.backedUp = true;
@@ -76,10 +84,15 @@ export class CompanionDraft {
   }
   edit(text: string) {
     this.text = text;
+    for (const path of this.attachments.keys()) if (!text.includes(`@{${path}}`)) this.attachments.delete(path);
     this.revision++;
     this.dirty = true;
     this.recovered = false;
     this.backup();
+  }
+  setAttachment(path: string, fingerprint: string) { this.attachments.set(path, fingerprint); }
+  selectedAttachments(text = this.text): DraftAttachment[] {
+    return [...this.attachments].filter(([path]) => text.includes(`@{${path}}`)).map(([path, fingerprint]) => ({ path, fingerprint }));
   }
   prepare(requestId: string) {
     if (!this.pending || this.pending.revision !== this.revision)
@@ -87,11 +100,13 @@ export class CompanionDraft {
         request: this.text,
         request_id: requestId,
         revision: this.revision,
+        attachments: this.selectedAttachments(),
       };
     this.backup();
     return {
       request: this.pending.request,
       request_id: this.pending.request_id,
+      attachments: this.pending.attachments || [],
     };
   }
   accepted(requestId: string) {
@@ -100,6 +115,7 @@ export class CompanionDraft {
       this.text = "";
       this.revision++;
       this.dirty = false;
+      this.attachments.clear();
     } else this.dirty = true; // Starting work clears the host draft; resave newer input.
     this.pending = null;
     this.backup();
@@ -115,12 +131,15 @@ export class CompanionDraft {
     text: string,
     jobRequestId: string | undefined,
     requestedRevision: number,
+    attachments: DraftAttachment[] = [],
   ) {
     if (
       this.pending &&
       jobRequestId === `phone:${this.id}:${this.pending.request_id}`
     )
       this.accepted(this.pending.request_id);
+    if (!this.dirty && !this.pending && requestedRevision === this.revision)
+      this.attachments = new Map(attachments.map((item) => [item.path, item.fingerprint]));
     if (
       !this.dirty &&
       !this.pending &&
@@ -135,6 +154,7 @@ export class CompanionDraft {
     this.remove();
     this.text = "";
     this.pending = null;
+    this.attachments.clear();
     this.dirty = false;
     this.revision++;
   }
@@ -161,6 +181,7 @@ export class CompanionDraft {
           text: this.text,
           revision: this.revision,
           pending: this.pending,
+          attachments: this.selectedAttachments(),
           updated: Date.now(),
         } satisfies Backup),
       );

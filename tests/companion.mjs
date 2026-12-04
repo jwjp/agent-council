@@ -19,14 +19,15 @@ import assert from "node:assert/strict";
 import { exeSuffix } from "../scripts/host-paths.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "council-companion-test-")),
+  data = join(root, "data"),
   project = join(root, "project-a"),
   other = join(root, "project-b"),
   bin = join(root, "bin");
-for (const p of [project, other, bin]) mkdirSync(p);
+for (const p of [data, project, other, bin]) mkdirSync(p);
 writeFileSync(join(project, "main.rs"), "first line\n// 한글 파일 내용\n");
 writeFileSync(join(other, "secret.txt"), "OTHER_PROJECT_PRIVATE");
 writeFileSync(
-  join(root, "settings.json"),
+  join(data, "settings.json"),
   JSON.stringify({
     folder: project,
     coder: "claude",
@@ -39,7 +40,7 @@ const exe = resolve(
 );
 const env = {
   ...process.env,
-  AGENT_COUNCIL_DATA: root,
+  AGENT_COUNCIL_DATA: data,
   AGENT_COUNCIL_AUTH_HOME: root,
   CLAUDE_CONFIG_DIR: join(root, ".claude"),
   GROK_HOME: join(root, ".grok"),
@@ -67,7 +68,7 @@ async function boot() {
   daemon = spawn(exe, ["--serve"], { env, windowsHide: true, stdio: "ignore" });
   for (let i = 0; i < 100; i++) {
     try {
-      runtime = JSON.parse(readFileSync(join(root, "runtime.json"), "utf8"));
+      runtime = JSON.parse(readFileSync(join(data, "runtime.json"), "utf8"));
       const res = await fetch(runtime.url + "/v1/health", {
         headers: { Authorization: "Bearer " + runtime.token },
       });
@@ -288,19 +289,30 @@ try {
   );
   assert.equal(file.line, 2);
   assert.ok(file.text.includes("한글"));
+  const phoneListing = await json(await p.request("/companion/v1/files/list", { path: "", query: "main" }));
+  assert.deepEqual(phoneListing.entries.map((entry) => entry.path), ["main.rs"]);
+  assert.ok(phoneListing.entries[0].fingerprint);
+  const phoneFingerprint = (await json(await p.request("/companion/v1/files/fingerprint", { path: "main.rs" }))).fingerprint;
+  assert.match(phoneFingerprint, /^sha256:/);
+  await json(await p.request("/companion/v1/draft", { text: "Inspect @{main.rs} in the fixture", attachments: [{ path: "main.rs", fingerprint: phoneFingerprint }] }, { method: "PUT" }));
+  assert.deepEqual((await json(await p.request("/companion/v1/state"))).draft_attachments, [{ path: "main.rs", fingerprint: phoneFingerprint }]);
+  await json(await p.request("/companion/v1/files/list", { path: "..", query: "" }), 400);
+  await json(await observer.request("/companion/v1/files/list", { path: "", query: "" }));
   const job = await json(
     await p.request("/companion/v1/jobs", {
-      request: "Inspect the fixture",
+      request: "Inspect @{main.rs} in the fixture",
       request_id: "same-request",
+      attachments: [{ path: "main.rs", fingerprint: phoneFingerprint }],
     }),
   );
   const duplicate = await json(
     await p.request("/companion/v1/jobs", {
-      request: "Inspect the fixture",
+      request: "Inspect @{main.rs} in the fixture",
       request_id: "same-request",
     }),
   );
   assert.equal(job.id, duplicate.id);
+  assert.deepEqual(job.files, ["main.rs"]);
   for (let i = 0; i < 100; i++) {
     const s = await json(await p.request("/companion/v1/state"));
     if (s.job?.status !== "running") break;
@@ -364,11 +376,11 @@ try {
   ]);
   assert.ok(ended, "Revocation must end an open event stream");
   controller.abort();
-  const dbFiles = readdirSync(root).filter((n) =>
+  const dbFiles = readdirSync(data).filter((n) =>
     n.startsWith("council.sqlite3"),
   );
   for (const name of dbFiles) {
-    const content = readFileSync(join(root, name));
+    const content = readFileSync(join(data, name));
     assert.ok(
       !content.includes(p2.jar.get("CouncilDevice")),
       "Device credential was persisted in cleartext",
@@ -465,6 +477,22 @@ try {
   });
   const changedError = await json(changedTeam, 400);
   assert.match(changedError.error, /Pair again/);
+  const beforeDelegation = (await local("/state")).settings;
+  await local("/settings", { ...beforeDelegation, execution_mode: "delegate", coder: "claude", workers: ["grok", "codex"], reviewers: [], permissions: "coder" }, "PUT");
+  const delegationPhone = phone();
+  await pair(delegationPhone, "Delegation phone");
+  const delegationSession = await json(await delegationPhone.request("/companion/v1/session"));
+  assert.equal(delegationSession.execution_mode, "delegate");
+  assert.deepEqual(delegationSession.workers, ["grok", "codex"]);
+  await json(await delegationPhone.request("/companion/v1/jobs", { request: "DELEGATE_SUCCESS", request_id: "phone-delegation" }));
+  for (let i = 0; i < 100 && (await local("/state")).job.status === "running"; i++) await pause(100);
+  const delegatedState = await json(await delegationPhone.request("/companion/v1/state"));
+  assert.equal(delegatedState.job.status, "done");
+  assert.ok(delegatedState.activity.some((e) => e.kind === "delegation_plan" && e.data.tasks.length === 2));
+  assert.ok(delegatedState.activity.some((e) => e.stage === "delegate:2" && e.text === "Done"));
+  assert.doesNotMatch(JSON.stringify(delegatedState), /config_dir/);
+  await local("/settings", beforeDelegation, "PUT");
+  console.log("PASS companion frozen delegation team, sequential work and persisted task snapshot");
   await local("/companion", { enabled: false, origin, port }, "PUT");
   console.log(
     "PASS companion approval/replay, cookie separation, CSRF, view-only grant, project/file/event scope, per-device drafts/idempotency, job execution, revocation/SSE, credential digests and restart persistence",

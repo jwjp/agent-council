@@ -45,6 +45,7 @@ import { CompanionSettings } from "./companion-settings";
 import { WorkflowProgress } from "./workflow-view";
 import { compactActivity, snapshotActivity } from "./companion-state";
 import { workflowProgress } from "./workflow";
+import { agentIssue, terminalPhases } from "./agent-outcome";
 import {
   api,
   connect,
@@ -68,17 +69,21 @@ import {
   type Settings,
   type Snapshot,
 } from "./types";
-import {
-  windows,
-  countdown,
-  summaryWindow,
-  percent,
-  quotaLabel,
-} from "./quotas";
 import { FilePreviewProvider, useFileLink } from "./file-preview";
 import { ReportChanges } from "./report-changes";
 import { ReportContent } from "./report-content";
 import { Usage, cursorCli } from "./usage-panel";
+import {
+  ProjectFiles,
+  FileChips,
+  fileQuery,
+  mentionAt,
+  insertMention,
+  selectedFiles,
+  draftAttachments,
+  removeSelectedFile,
+  type ProjectEntry,
+} from "./project-files";
 
 type Translate = (en: string, ko: string) => string;
 function AgentMark({
@@ -111,10 +116,12 @@ function AgentProblem({
   message,
   agent,
   t,
+  issue,
 }: {
   message: string;
   agent: string;
   t: Translate;
+  issue?: ReturnType<typeof agentIssue>;
 }) {
   const auth =
     /authentication required|not authenticated|sign.?in|login.*first|unauthorized/i.test(
@@ -125,11 +132,21 @@ function AgentProblem({
       <div>
         <AlertCircle size={17} />
         <strong>
-          {auth
+          {issue?.reason === "peer_failure"
+            ? t("Stopped after another task could not complete", "다른 작업의 중단으로 함께 멈췄습니다")
+            : issue?.reason === "cancelled"
+              ? t("Stopped", "중지됨")
+            : issue?.reason === "blocked"
+              ? t("Assignment blocked", "작업을 완료할 수 없습니다")
+            : auth
             ? t("CLI sign-in needed", "CLI 로그인이 필요합니다")
             : t("This agent needs attention", "에이전트 상태를 확인해 주세요")}
         </strong>
       </div>
+      {issue?.reason === "peer_failure" && <p>{t(
+        `Task ${issue.causeTask || ""} (${agentName(issue.causeAgent || "", undefined)}) could not complete. This agent was stopped; its changes were not applied.`,
+        `위임 작업 ${issue.causeTask || ""} (${agentName(issue.causeAgent || "", undefined)})이 완료되지 않아 중단됐습니다. 이 에이전트의 변경은 반영되지 않았습니다.`,
+      )}</p>}
       {auth && agent === "agent" && (
         <p>
           {t(
@@ -224,8 +241,14 @@ const phaseLabel = (phase: string, t: Translate) =>
     Verifying: t("Checking the improvements", "수정 결과를 다시 확인하는 중"),
     Discussing: t("Comparing perspectives", "의견을 맞춰보는 중"),
     Reporting: t("Connecting the dots", "보고서를 다듬는 중"),
+    Planning: t("Planning assignments", "위임 계획을 세우는 중"),
+    "Awaiting merge": t("Waiting to apply changes", "변경 반영 대기"),
+    "Not applied": t("Not applied", "미반영"),
+    Integrating: t("Integrating worker results", "작업 결과를 통합하는 중"),
     Done: t("Done", "완료"),
     Failed: t("Needs attention", "확인 필요"),
+    Blocked: t("Blocked", "진행 불가"),
+    Stopped: t("Stopped", "중지됨"),
   })[phase] || t("Ready", "준비");
 function latestPhase(events: Activity[], agent: string) {
   return events.filter((e) => e.agent === agent && e.kind === "phase").at(-1);
@@ -236,6 +259,12 @@ export default function App() {
     [draft, setDraft] = useState(""),
     [error, setError] = useState(""),
     [connected, setConnected] = useState(false);
+  const [filePanel, setFilePanel] = useState(false),
+    [mention, setMention] = useState<{ start: number; query: string } | null>(
+      null,
+    ),
+    [mentionFiles, setMentionFiles] = useState<ProjectEntry[]>([]),
+    [mentionIndex, setMentionIndex] = useState(0);
   const [modal, setModal] = useState<
       "settings" | "team" | "update" | "companion" | null
     >(null),
@@ -259,6 +288,7 @@ export default function App() {
     currentJob = useRef(""),
     draftValue = useRef(""),
     pendingRequest = useRef<{ text: string; id: string } | null>(null),
+    attachmentFingerprints = useRef(new Map<string, string>()),
     composition = useRef(false),
     input = useRef<HTMLTextAreaElement>(null);
   const t: Translate = useCallback(
@@ -289,6 +319,7 @@ export default function App() {
         if (!alive) return;
         setDraft(initial.draft);
         draftValue.current = initial.draft;
+        attachmentFingerprints.current = new Map((initial.draft_attachments || []).map((item) => [item.path, item.fingerprint]));
         await subscribe(
           initial.cursor,
           abort.signal,
@@ -365,24 +396,93 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("split", String(split));
   }, [split]);
-  const changeDraft = (text: string) => {
+  const changeDraft = (text: string, caret?: number) => {
     setDraft(text);
     draftValue.current = text;
+    const selected = selectedFiles(text);
+    for (const path of attachmentFingerprints.current.keys())
+      if (!selected.includes(path)) attachmentFingerprints.current.delete(path);
+    setMention(caret === undefined ? null : mentionAt(text, caret));
+    setMentionIndex(0);
     if (draftTimer.current) clearTimeout(draftTimer.current);
     const folder = currentFolder.current;
     draftTimer.current = setTimeout(
       () =>
-        void api("/draft", { folder, text }, "PUT").catch((e) =>
+        void api("/draft", { folder, text, attachments: draftAttachments(text, attachmentFingerprints.current) }, "PUT").catch((e) =>
           setError(String(e)),
         ),
       400,
     );
   };
   useEffect(() => {
+    if (!mention || !state?.settings.folder) {
+      setMentionFiles([]);
+      return;
+    }
+    let live = true;
+    setMentionFiles([]);
+    const timer = setTimeout(() => {
+      void api<{ entries: ProjectEntry[] }>(fileQuery("", mention.query))
+        .then((value) => {
+          if (live) setMentionFiles(value.entries.slice(0, 20));
+        })
+        .catch(() => {
+          if (live) setMentionFiles([]);
+        });
+    }, 120);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [mention?.query, mention?.start, state?.settings.folder]);
+  const chooseMention = async (entry: ProjectEntry) => {
+    if (!mention) return;
+    const end = input.current?.selectionStart ?? draft.length;
+    const result = entry.directory
+      ? {
+          text:
+            draft.slice(0, mention.start) +
+            `@${entry.path}/` +
+            draft.slice(end),
+          caret: mention.start + entry.path.length + 2,
+        }
+      : insertMention(draft, mention.start, end, entry.path);
+    if (!entry.directory) {
+      try {
+        const { fingerprint } = await api<{ fingerprint: string }>("/files/fingerprint", { path: entry.path });
+        if (draftValue.current !== draft) return;
+        attachmentFingerprints.current.set(entry.path, fingerprint);
+      } catch (error) { setError(String(error)); return; }
+    }
+    changeDraft(result.text, entry.directory ? result.caret : undefined);
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(result.caret, result.caret);
+    });
+  };
+  const addProjectFile = async (entry: ProjectEntry) => {
+    const path = entry.path;
+    const start = input.current?.selectionStart ?? draft.length;
+    const end = input.current?.selectionEnd ?? start;
+    const prefix = start && !/\s/.test(draft[start - 1]) ? " " : "";
+    const addition = `${prefix}@{${path}} `;
+    try {
+      const { fingerprint } = await api<{ fingerprint: string }>("/files/fingerprint", { path });
+      if (draftValue.current !== draft) return;
+      attachmentFingerprints.current.set(path, fingerprint);
+    } catch (error) { setError(String(error)); return; }
+    changeDraft(draft.slice(0, start) + addition + draft.slice(end));
+    const caret = start + addition.length;
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(caret, caret);
+    });
+  };
+  useEffect(() => {
     const flush = () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       draftTimer.current = null;
-      void persistDraft(currentFolder.current, draftValue.current).catch((e) =>
+      void persistDraft(currentFolder.current, draftValue.current, draftAttachments(draftValue.current, attachmentFingerprints.current)).catch((e) =>
         setError(String(e)),
       );
     };
@@ -401,7 +501,14 @@ export default function App() {
   }, []);
   const busy = state?.job?.status === "running";
   const send = async () => {
-    if (composition.current || sending || busy || !draft.trim() || !state)
+    if (
+      composition.current ||
+      sending ||
+      busy ||
+      !draft.trim() ||
+      !state ||
+      state.project_available === false
+    )
       return;
     if (draft.trim() === "/usage") {
       setUsage(true);
@@ -418,6 +525,7 @@ export default function App() {
       await api("/jobs", {
         request: text,
         request_id: pendingRequest.current.id,
+        attachments: draftAttachments(text, attachmentFingerprints.current),
       });
       pendingRequest.current = null;
       changeDraft("");
@@ -435,7 +543,7 @@ export default function App() {
     if (currentFolder.current)
       await api(
         "/draft",
-        { folder: currentFolder.current, text: draftValue.current },
+        { folder: currentFolder.current, text: draftValue.current, attachments: draftAttachments(draftValue.current, attachmentFingerprints.current) },
         "PUT",
       );
     const next = await api<Snapshot>("/settings", settings, "PUT");
@@ -445,17 +553,22 @@ export default function App() {
     currentJob.current = next.job?.id || "";
     if (previousFolder.toLowerCase() !== next.settings.folder.toLowerCase()) {
       // Preserve text entered while a project change was in flight.
-      await persistDraft(previousFolder, draftValue.current);
+      await persistDraft(previousFolder, draftValue.current, draftAttachments(draftValue.current, attachmentFingerprints.current));
       setDraft(next.draft);
       draftValue.current = next.draft;
+      attachmentFingerprints.current = new Map((next.draft_attachments || []).map((item) => [item.path, item.fingerprint]));
     }
     setModal(null);
+    setError("");
   };
   const participants = state
     ? [
         ...new Set([
           ...(state.settings.coder ? [state.settings.coder] : []),
           ...state.settings.reviewers,
+          ...(state.settings.execution_mode === "delegate"
+            ? state.settings.workers || []
+            : []),
         ]),
       ]
     : [];
@@ -670,7 +783,10 @@ export default function App() {
                       <span className="team-role">
                         {a === state?.settings.coder
                           ? t("Lead", "담당")
-                          : t("Review", "검토")}
+                          : state?.settings.execution_mode === "delegate" &&
+                              state.settings.workers?.includes(a)
+                            ? t("Worker", "작업자")
+                            : t("Review", "검토")}
                       </span>
                     </div>
                   ))}
@@ -724,6 +840,14 @@ export default function App() {
                 </span>
               )}
               <div className="grow" />
+              <button
+                className={"view-button " + (filePanel ? "selected" : "")}
+                onClick={() => setFilePanel(!filePanel)}
+                aria-label={t("Browse project files", "프로젝트 파일 보기")}
+              >
+                <Folder size={15} />
+                <span>{t("Files", "파일")}</span>
+              </button>
               {!!state?.messages.length && (
                 <button
                   className={"view-button " + (split ? "selected" : "")}
@@ -738,6 +862,28 @@ export default function App() {
                 </button>
               )}
             </header>
+            {filePanel && state && (
+              <ProjectFiles
+                key={state.settings.folder}
+                folder={state.settings.folder}
+                ko={state.settings.language === "한국어"}
+                onClose={() => setFilePanel(false)}
+                onSelect={addProjectFile}
+              />
+            )}
+            {state?.project_available === false && (
+              <div className="error-banner project-unavailable" role="status">
+                <span>
+                  {t(
+                    "The project folder is unavailable. Saved conversations and drafts are retained. Choose an existing folder to continue.",
+                    "프로젝트 폴더에 접근할 수 없습니다. 저장된 대화와 초안은 유지됩니다. 계속하려면 현재 존재하는 폴더를 선택해 주세요.",
+                  )}
+                </span>
+                <button onClick={() => void folderShortcut()}>
+                  {t("Choose project", "프로젝트 선택")}
+                </button>
+              </div>
+            )}
             {error && (
               <div className="error-banner" role="alert">
                 <span>{error}</span>
@@ -827,6 +973,13 @@ export default function App() {
                           {t("YOU", "요청")}
                         </span>
                         <div title={state.job.request}>{state.job.request}</div>
+                        {!!state.job.files?.length && (
+                          <small className="request-files">
+                            {state.job.files
+                              .map((path) => `@${path}`)
+                              .join(" · ")}
+                          </small>
+                        )}
                         <span className={"job-badge " + state.job.status}>
                           {busy ? (
                             <span className="pulse-dot" />
@@ -864,6 +1017,7 @@ export default function App() {
                       job={state.job}
                       events={activeActivity}
                       settings={state.settings}
+                      labels={state.agent_labels}
                       t={t}
                     />
                     {split ? (
@@ -934,8 +1088,10 @@ export default function App() {
                     <div className="agent-status-strip">
                       {participants.map((a) => {
                         const p = latestPhase(activeActivity, a);
+                        const issue = agentIssue(activeActivity, state.job, a);
+                        const phase = issue?.reason === "peer_failure" || issue?.reason === "cancelled" ? "Stopped" : p?.text || "";
                         const active =
-                          busy && p && !["Done", "Failed"].includes(p.text);
+                          busy && p && !terminalPhases.includes(phase);
                         return (
                           <button
                             key={a}
@@ -951,13 +1107,13 @@ export default function App() {
                                 "agent-state " +
                                 (active
                                   ? "working"
-                                  : p?.text === "Failed"
+                                  : ["Failed", "Blocked"].includes(phase)
                                     ? "failed"
                                     : "")
                               }
                             >
                               {active && <span className="pulse-dot" />}
-                              {phaseLabel(p?.text || "", t)}
+                              {phaseLabel(phase, t)}
                               {active && (
                                 <small>
                                   {Math.max(
@@ -976,6 +1132,46 @@ export default function App() {
                     </div>
                   )}
                   <div className={"composer " + (busy ? "busy" : "")}>
+                    <FileChips
+                      text={draft}
+                      ko={state.settings.language === "한국어"}
+                      onRemove={(path) => {
+                        changeDraft(removeSelectedFile(draft, path));
+                        input.current?.focus();
+                      }}
+                    />
+                    {mention && (
+                      <div
+                        className="mention-menu"
+                        role="listbox"
+                        aria-label={t("Project files", "프로젝트 파일")}
+                      >
+                        {mentionFiles.length ? (
+                          mentionFiles.map((entry, index) => (
+                            <button
+                              key={entry.path}
+                              role="option"
+                              aria-selected={mentionIndex === index}
+                              className={
+                                mentionIndex === index ? "selected" : ""
+                              }
+                              onMouseDown={(event) => event.preventDefault()}
+                              onClick={() => chooseMention(entry)}
+                            >
+                              <span>{entry.directory ? "▸" : "@"}</span>
+                              {entry.path}
+                            </button>
+                          ))
+                        ) : (
+                          <p>
+                            {t(
+                              "No matching project files",
+                              "일치하는 프로젝트 파일이 없습니다",
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    )}
                     <textarea
                       ref={input}
                       value={draft}
@@ -983,18 +1179,71 @@ export default function App() {
                         "Ask, build, or get a fresh perspective…",
                         "질문하거나, 만들거나, 새로운 의견을 구해보세요…",
                       )}
-                      onChange={(e) => changeDraft(e.target.value)}
+                      onChange={(e) =>
+                        changeDraft(e.target.value, e.target.selectionStart)
+                      }
                       onCompositionStart={() => {
                         composition.current = true;
                       }}
                       onCompositionEnd={(e) => {
                         composition.current = false;
-                        changeDraft(e.currentTarget.value);
+                        changeDraft(
+                          e.currentTarget.value,
+                          e.currentTarget.selectionStart,
+                        );
                       }}
                       onKeyDown={(e) => {
+                        if (e.key === "Enter" && e.altKey && !e.nativeEvent.isComposing && !composition.current && e.keyCode !== 229) {
+                          e.preventDefault();
+                          const target = e.currentTarget;
+                          const start = target.selectionStart, end = target.selectionEnd;
+                          const next = target.value.slice(0, start) + "\n" + target.value.slice(end);
+                          changeDraft(next);
+                          setMention(null);
+                          requestAnimationFrame(() => target.setSelectionRange(start + 1, start + 1));
+                          return;
+                        }
+                        if (
+                          mention &&
+                          !e.nativeEvent.isComposing &&
+                          !composition.current
+                        ) {
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setMention(null);
+                            return;
+                          }
+                          if (e.key === "ArrowDown" && mentionFiles.length) {
+                            e.preventDefault();
+                            setMentionIndex(
+                              (value) => (value + 1) % mentionFiles.length,
+                            );
+                            return;
+                          }
+                          if (e.key === "ArrowUp" && mentionFiles.length) {
+                            e.preventDefault();
+                            setMentionIndex(
+                              (value) =>
+                                (value - 1 + mentionFiles.length) %
+                                mentionFiles.length,
+                            );
+                            return;
+                          }
+                          if (
+                            e.key === "Enter" &&
+                            !e.shiftKey &&
+                            !e.altKey &&
+                            mentionFiles.length
+                          ) {
+                            e.preventDefault();
+                            chooseMention(mentionFiles[mentionIndex]);
+                            return;
+                          }
+                        }
                         if (
                           e.key === "Enter" &&
                           !e.shiftKey &&
+                          !e.altKey &&
                           !e.nativeEvent.isComposing &&
                           !composition.current &&
                           e.keyCode !== 229
@@ -1027,6 +1276,12 @@ export default function App() {
                                       void saveSettings({
                                         ...state.settings,
                                         coder: a,
+                                        execution_mode: a
+                                          ? state.settings.execution_mode
+                                          : "review",
+                                        workers: (
+                                          state.settings.workers || []
+                                        ).filter((r) => r !== a),
                                         reviewers:
                                           state.settings.reviewers.filter(
                                             (r) => r !== a,
@@ -1138,7 +1393,6 @@ export default function App() {
                         )}
                       </button>
                       <div className="grow" />
-                      <span className="key-hint">Shift ↵</span>
                       {busy ? (
                         <button
                           className="send-button stop"
@@ -1155,7 +1409,12 @@ export default function App() {
                         <button
                           className="send-button"
                           aria-label={t("Send", "보내기")}
-                          disabled={!draft.trim() || sending || !connected}
+                          disabled={
+                            !draft.trim() ||
+                            sending ||
+                            !connected ||
+                            state?.project_available === false
+                          }
                           onClick={() => void send()}
                         >
                           <ArrowUp size={19} />
@@ -1171,8 +1430,8 @@ export default function App() {
                             "창을 닫아도 작업은 계속됩니다.",
                           )
                         : t(
-                            "Enter to send · Shift + Enter for a new line",
-                            "Enter 전송 · Shift + Enter 줄바꿈",
+                            "Enter to send · Shift / Alt + Enter for a new line",
+                            "Enter 전송 · Shift / Alt + Enter 줄바꿈",
                           )}
                     </span>
                     <span>
@@ -1196,74 +1455,6 @@ export default function App() {
             {t("Usage", "사용량")}
             <ChevronDown size={11} />
           </button>
-          <div className="quota-strip">
-            {availableAgents.map((a) => {
-              const name = agentName(a, state?.agent_labels);
-              const quota = windows(a, state?.limits[a]);
-              const w = summaryWindow(quota);
-              const meta = state?.limits[a] as
-                { status?: string; message?: string } | undefined;
-              return (
-                <button
-                  key={a}
-                  className={meta?.status === "stale" ? "quota-is-stale" : ""}
-                  aria-label={
-                    name + t(" usage", " 사용량")
-                  }
-                  title={
-                    name +
-                    ": " +
-                    (meta?.status === "stale"
-                      ? t("Last known · ", "이전 조회값 · ")
-                      : "") +
-                    (w
-                      ? quota
-                          .map(
-                            (q) =>
-                              `${q.label} · ${percent(q.used)} used · ${countdown(q.reset)}`,
-                          )
-                          .join("\n")
-                      : meta?.message || "Checking usage…")
-                  }
-                  onClick={() => {
-                    setUsageAgent(a);
-                    setUsage(true);
-                  }}
-                >
-                  <AgentMark agent={a} small />
-                  <span className="quota-name">
-                    {isAgentProfile(a) ? name : name.replace(/ (Code|Agent|CLI)$/, "")}
-                  </span>
-                  {w ? (
-                    <>
-                      <span
-                        className={
-                          "tiny-meter " + (w.used >= 85 ? "danger" : "")
-                        }
-                      >
-                        <i style={{ width: `${w.used}%` }} />
-                      </span>
-                      <span className="quota-period">
-                        {quotaLabel(w.label)}
-                      </span>
-                      <span>{percent(w.used)}</span>
-                      <small>{countdown(w.reset)}</small>
-                    </>
-                  ) : (
-                    <span>
-                      {meta?.status === "loading"
-                        ? "…"
-                        : meta?.status === "signed_out"
-                          ? t("Sign in", "로그인")
-                          : meta?.status === "unlimited"
-                            ? "∞"
-                            : "—"}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
           <div className="grow" />
           <span className="connection-indicator">
             {connected ? <Wifi size={12} /> : <WifiOff size={12} />}
@@ -1388,10 +1579,14 @@ function Conversation({
   );
 }
 function stageLabel(stage: string, t: Translate) {
+  if (stage.startsWith("delegate:"))
+    return `${t("Delegated task", "위임 작업")} ${stage.split(":")[1]}`;
   return (
     (
       {
         work: t("Work", "작업 결과"),
+        plan: t("Delegation plan", "위임 계획"),
+        integration: t("Integration", "통합·확인"),
         review: t("Independent review", "개별 검수"),
         refinement: t("Refinement", "검토 의견 반영"),
         verification: t("Verification", "수정 결과 재검토"),
@@ -1440,6 +1635,7 @@ function AgentPane({
           progress.members.includes(m.role)),
     );
   const last = latestPhase(events, agent);
+  const issue = agentIssue(events, state.job, agent);
   const notes = events.filter(
     (e) =>
       e.agent === agent && ["note", "tool", "phase", "error"].includes(e.kind),
@@ -1471,24 +1667,31 @@ function AgentPane({
     <ReportChanges key={state.job.id} job={state.job.id} t={t} />
   );
   const compactReport = reportView && messages.some((m) => !!m.report_summary);
+  const active =
+    state.job?.status === "running" &&
+    last &&
+    !terminalPhases.includes(last.text);
+  const liveNote = active && note?.stage === last.stage ? note : undefined;
+  const liveTool = active
+    ? notes.filter((e) => e.kind === "tool" && e.stage === last.stage).at(-1)
+    : undefined;
   const scrollKey = log
     ? notes.at(-1)?.id
     : reportView
       ? messages.at(-1)?.time
-      : messages.length;
+      : `${messages.length}:${liveNote?.id ?? ""}:${liveTool?.id ?? ""}:${issue?.event.id ?? ""}`;
   useLayoutEffect(() => {
     if (reportView) {
       if (ref.current) ref.current.scrollTop = 0;
+      setUnread(false);
+    } else if (issue && !log && follow.current && ref.current) {
+      ref.current.scrollTop = 0;
       setUnread(false);
     } else if (follow.current && ref.current) {
       ref.current.scrollTop = ref.current.scrollHeight;
       setUnread(false);
     } else if (!log) setUnread(true);
   }, [scrollKey, log, agent, reportView]);
-  const active =
-    state.job?.status === "running" &&
-    last &&
-    !["Done", "Failed"].includes(last.text);
   return (
     <section className="agent-pane">
       <header className="pane-header">
@@ -1528,7 +1731,7 @@ function AgentPane({
             ? progress?.running
               ? stageLabel(progress.stage, t)
               : t("The shared conclusion", "의견을 모은 최종 결론")
-            : phaseLabel(last?.text || "", t)}
+            : phaseLabel(issue?.reason === "peer_failure" || issue?.reason === "cancelled" ? "Stopped" : last?.text || "", t)}
         </span>
         {active && (
           <small>
@@ -1583,21 +1786,54 @@ function AgentPane({
               </div>
             )}
           </div>
-        ) : messages.length ? (
-          messages.map((m, i) => (
-            <article key={i} className="pane-report">
-              <div className="report-stage">{stageLabel(m.stage, t)}</div>
-              {m.stage === "error" ? (
-                <AgentProblem message={m.text} agent={agent} t={t} />
-              ) : (
-                <ReportContent
-                  message={m}
-                  render={(text) => <Markdown text={text} />}
-                  label={t("Review details", "검수 근거")}
-                />
-              )}
-            </article>
-          ))
+        ) : messages.length || active || issue ? (
+          <>
+            {messages.map((m, i) => (
+              <article key={i} className="pane-report">
+                <div className="report-stage">{stageLabel(m.stage, t)}</div>
+                {m.stage === "error" ? (
+                  <AgentProblem message={m.text} agent={agent} t={t} issue={m.text === issue?.event.text ? issue : undefined} />
+                ) : (
+                  <ReportContent
+                    message={m}
+                    render={(text) => <Markdown text={text} />}
+                    label={t("Review details", "검수 근거")}
+                  />
+                )}
+              </article>
+            ))}
+            {issue && !messages.some((m) => m.stage === "error" && m.text === issue.event.text) && (
+              <article className="pane-report">
+                <div className="report-stage">{stageLabel(issue.event.stage, t)}</div>
+                <AgentProblem message={issue.event.text} agent={agent} t={t} issue={issue} />
+              </article>
+            )}
+            {active && (
+              <article
+                className="pane-report live-progress"
+                aria-label={t("Live progress", "실시간 진행")}
+              >
+                <div className="report-stage">
+                  {t("Live progress", "실시간 진행")}
+                </div>
+                {liveNote ? (
+                  <Markdown text={liveNote.text} />
+                ) : (
+                  <p>
+                    {t(
+                      "Waiting for the agent's first progress message…",
+                      "에이전트의 첫 진행 메시지를 기다리고 있어요…",
+                    )}
+                  </p>
+                )}
+                {liveTool && (
+                  <div className="live-tool">
+                    {t("Latest tool", "최근 실행 도구")}: {liveTool.text}
+                  </div>
+                )}
+              </article>
+            )}
+          </>
         ) : (
           <div className="pane-empty">
             <AgentMark agent={agent} />
@@ -1709,10 +1945,7 @@ function SettingsModal({
     setValue((old) => ({ ...old, ...v }));
   const choices = agentChoices(value);
   const labels = Object.fromEntries(
-    (value.agent_profiles ?? []).map((p) => [
-      p.name,
-      p.display_name ?? p.name,
-    ]),
+    (value.agent_profiles ?? []).map((p) => [p.name, p.display_name ?? p.name]),
   );
   async function browse(reference = false) {
     try {
@@ -1768,15 +2001,55 @@ function SettingsModal({
         <div className="settings-content scrollable">
           {tab === "agents" && (
             <>
+              <section>
+                <h3>{t("Execution mode", "실행 모드")}</h3>
+                <select
+                  aria-label={t("Execution mode", "실행 모드")}
+                  value={value.execution_mode || "review"}
+                  onChange={(e) =>
+                    update({
+                      execution_mode: e.target
+                        .value as Settings["execution_mode"],
+                      coder:
+                        e.target.value === "delegate"
+                          ? value.coder || "claude"
+                          : value.coder,
+                    })
+                  }
+                >
+                  <option value="review">
+                    {t("Lead and review", "담당자 작업·검수")}
+                  </option>
+                  <option value="delegate">
+                    {t("Delegation", "위임 모드")}
+                  </option>
+                </select>
+                <p>
+                  {t(
+                    "In delegation mode the lead plans assignments, independent workers run in separate working copies (up to 2 at once), changes are applied in order, and the lead integrates the results. Independent reviewers inspect afterwards.",
+                    "위임 모드에서는 담당자가 범위를 판단해 작업을 분배하고, 독립 작업은 별도 폴더에서 최대 2개까지 동시에 실행하고 변경분을 순서대로 반영한 뒤 담당자가 통합합니다. 독립 검수자는 그 결과를 검토합니다.",
+                  )}
+                </p>
+              </section>
               <section className="agent-account-providers">
                 {accountProviders.map((provider) => (
-                  <AgentAccounts key={provider} provider={provider} value={value} update={update} t={t} />
+                  <AgentAccounts
+                    key={provider}
+                    provider={provider}
+                    value={value}
+                    update={update}
+                    t={t}
+                  />
                 ))}
               </section>
               <section>
                 <h3>
                   {t("Lead agent", "담당 AI")}
-                  <span className="optional">{t("Optional", "선택 사항")}</span>
+                  <span className="optional">
+                    {value.execution_mode === "delegate"
+                      ? t("Required", "필수")
+                      : t("Optional", "선택 사항")}
+                  </span>
                 </h3>
                 <p>
                   {t(
@@ -1785,7 +2058,10 @@ function SettingsModal({
                   )}
                 </p>
                 <div className="agent-choices">
-                  {[...choices, null].map((a) => (
+                  {[
+                    ...choices,
+                    ...(value.execution_mode === "delegate" ? [] : [null]),
+                  ].map((a) => (
                     <button
                       className={
                         "agent-choice " + (value.coder === a ? "chosen" : "")
@@ -1794,6 +2070,7 @@ function SettingsModal({
                       onClick={() =>
                         update({
                           coder: a,
+                          workers: (value.workers || []).filter((r) => r !== a),
                           reviewers: value.reviewers.filter((r) => r !== a),
                         })
                       }
@@ -1813,6 +2090,60 @@ function SettingsModal({
                   ))}
                 </div>
               </section>
+              {value.execution_mode === "delegate" && (
+                <section className="worker-team">
+                  <h3>
+                    {t("Workers", "작업자")}{" "}
+                    <span className="optional">
+                      {value.workers?.length || 0} {t("selected", "명 선택")}
+                    </span>
+                  </h3>
+                  <p>
+                    {t(
+                      "The lead selects only the workers needed for the request. With no workers, the lead handles the task directly. File assignments guide execution; they do not sandbox full-access tools.",
+                      "담당자가 요청에 필요한 작업자만 선택합니다. 작업자를 선택하지 않으면 담당자가 직접 처리합니다. 파일 지정은 작업 지침이며 전체 권한 도구를 격리하지 않습니다.",
+                    )}
+                  </p>
+                  <div className="review-choices">
+                    {choices.map((a) => {
+                      const selected = value.workers?.includes(a) || false;
+                      return (
+                        <button
+                          key={a}
+                          disabled={value.coder === a}
+                          aria-pressed={selected}
+                          className={
+                            "review-choice " + (selected ? "chosen" : "")
+                          }
+                          onClick={() =>
+                            update({
+                              workers: selected
+                                ? value.workers?.filter((r) => r !== a)
+                                : [...(value.workers || []), a],
+                              reviewers: value.reviewers.filter((r) => r !== a),
+                            })
+                          }
+                        >
+                          <AgentMark agent={a} />
+                          <div>
+                            <strong>{agentName(a, labels)}</strong>
+                            <small>
+                              {t("Implementation worker", "구현 작업자")}
+                            </small>
+                          </div>
+                          <span
+                            className={
+                              "check-box " + (selected ? "checked" : "")
+                            }
+                          >
+                            {selected && <Check size={11} />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
               <section>
                 <h3>
                   {t("Review team", "검토 AI")}
@@ -1831,8 +2162,7 @@ function SettingsModal({
                     const selected = value.reviewers.includes(a),
                       coder = value.coder === a,
                       installed = detected.find((d) => d.id === a)?.installed,
-                      newProfile =
-                        isAgentProfile(a) && installed === undefined;
+                      newProfile = isAgentProfile(a) && installed === undefined;
                     return (
                       <button
                         key={a}
@@ -1845,6 +2175,9 @@ function SettingsModal({
                             reviewers: selected
                               ? value.reviewers.filter((r) => r !== a)
                               : [...value.reviewers, a],
+                            workers: (value.workers || []).filter(
+                              (r) => r !== a,
+                            ),
                           })
                         }
                       >

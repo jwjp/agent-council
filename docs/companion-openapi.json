@@ -146,7 +146,7 @@
     "/session": {
       "get": {
         "operationId": "companionSession",
-        "description": "Sanitized device/project/team/access/expiry and protocol=companion-v1.",
+        "description": "Sanitized device/project/team/access/expiry and protocol=companion-v1. Team includes execution_mode and workers frozen at pairing; configuration paths are omitted.",
         "responses": {
           "200": {
             "description": "Success"
@@ -178,7 +178,7 @@
     "/state": {
       "get": {
         "operationId": "companionState",
-        "description": "Snapshot of the approved project, private device draft, sanitized account quotas, can_cancel for own jobs and current permission ceiling. Does not change host selection.",
+        "description": "Snapshot of the approved project, private device draft, sanitized account quotas, can_cancel for own jobs and current permission ceiling. Includes persisted delegation_plan and per-task phases when the paired team uses delegation. Does not change host selection.",
         "responses": {
           "200": {
             "description": "Success"
@@ -231,10 +231,31 @@
                   "text": {
                     "type": "string",
                     "description": "At most 64,000 UTF-8 bytes"
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "fingerprint": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "fingerprint"
+                      ],
+                      "additionalProperties": false
+                    }
                   }
                 },
                 "required": [
-                  "text"
+                  "text",
+                  "attachments"
                 ],
                 "additionalProperties": false
               }
@@ -299,11 +320,35 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 64
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "fingerprint": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "fingerprint"
+                      ],
+                      "additionalProperties": false
+                    }
                   }
                 },
                 "required": [
                   "request",
-                  "request_id"
+                  "request_id",
+                  "attachments"
                 ],
                 "additionalProperties": false
               }
@@ -467,6 +512,134 @@
                 },
                 "required": [
                   "target"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Pairing or device credential missing, expired or revoked"
+          },
+          "403": {
+            "description": "Wrong origin, view-only grant or outside approved scope"
+          },
+          "409": {
+            "description": "Project already has active work"
+          },
+          "413": {
+            "description": "Request body exceeds 128 KiB"
+          },
+          "429": {
+            "description": "Rate or device/invitation limit"
+          },
+          "503": {
+            "description": "Gateway disabled or unavailable"
+          }
+        }
+      }
+    },
+    "/files/list": {
+      "post": {
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Must exactly match the host-configured origin; browser sets this automatically."
+          }
+        ],
+        "operationId": "listCompanionProjectFiles",
+        "description": "Bounded browsing or recursive search within the approved project. Omits hidden, generated, private and symbolic-link paths. Files include a send-time fingerprint.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "query"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Pairing or device credential missing, expired or revoked"
+          },
+          "403": {
+            "description": "Wrong origin, view-only grant or outside approved scope"
+          },
+          "409": {
+            "description": "Project already has active work"
+          },
+          "413": {
+            "description": "Request body exceeds 128 KiB"
+          },
+          "429": {
+            "description": "Rate or device/invitation limit"
+          },
+          "503": {
+            "description": "Gateway disabled or unavailable"
+          }
+        }
+      }
+    },
+    "/files/fingerprint": {
+      "post": {
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Must exactly match the host-configured origin; browser sets this automatically."
+          }
+        ],
+        "operationId": "fingerprintCompanionProjectFile",
+        "description": "Return a host-computed content fingerprint for a selected file in the approved project, or a metadata fingerprint above 16 MiB.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
                 ],
                 "additionalProperties": false
               }

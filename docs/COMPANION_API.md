@@ -33,11 +33,13 @@ Current source also serves the public `/companion/manifest.webmanifest` (`applic
 | POST `/pair/complete` | Pending cookie; `{status:"pending"}` until approved, then set a 30-day HttpOnly, SameSite=Strict device cookie (Secure for HTTPS) and return sanitized session |
 | GET `/session` | Device cookie; bound project, team, access and expiry, protocol `companion-v1` |
 | GET `/state` | Bound-project messages/job/usage/activity and this device's draft; no local runtime descriptor/provider credentials |
-| PUT `/draft` | `{text}`; private device draft; leaves desktop and other-device drafts intact |
-| POST `/jobs` | `{request,request_id}`; work grant required; server namespaces idempotency keys per device and executes the approved project/team without changing desktop selection |
+| PUT `/draft` | `{text,attachments?}`; private device draft and selected-file fingerprints; leaves desktop and other-device drafts intact |
+| POST `/jobs` | `{request,request_id,attachments?}`; work grant required; selected `@{path}` files are revalidated on the host; server namespaces idempotency keys per device and executes the approved project/team without changing desktop selection |
 | POST `/jobs/{id}/cancel` | Work grant; only jobs submitted by this device |
 | GET `/events?after=N` | Persisted SSE replay/live events filtered to the approved project; revocation/disable ends access |
 | POST `/files/read` | `{target}`; same bounded read-only preview within approved project/reference roots |
+| POST `/files/list` | `{path,query}`; bounded project browsing/search with hidden, generated, private and symbolic-link paths excluded; file entries include a size/modified-time fingerprint for send-time validation |
+| POST `/files/fingerprint` | `{path}`; return a SHA-256 selection fingerprint for an approved project file up to 16 MiB, otherwise a metadata fingerprint. Persist it with the draft and include it on job submission; changed selections must be picked again. |
 | POST `/usage/refresh` | Schedule sanitized provider quota refresh, rate limited to once per 30 seconds per device |
 | POST `/logout` | Revoke own credential and clear cookies |
 
@@ -48,3 +50,5 @@ Errors return `{error}`: 400 invalid input, 401 missing/expired/revoked credenti
 Verification must cover approval, rejection, expiry/replay, observers, per-device drafts/idempotency, project/file/event isolation, denial of local admin routes, revocation (including open SSE), restart persistence and reconnect. Local loopback browser tests are not evidence of an actual phone/Tailscale route working.
 
 Workflow progress uses the same additive `workflow` events as the local runtime: `stage` and `data.participants` announce a round, and per-agent `phase` outcomes determine actual completion counts. Compact snapshots retain workflow milestones and phase outcomes as well as complete latest notes. Phone clients apply these events directly without a full snapshot request per note/tool update. A `question` stage displays the current lead's question in the council tab; it does not run extra review rounds while awaiting a user reply.
+
+Delegation grants freeze `execution_mode` and `workers` with the paired team. Worker profiles receive the same mapping checks as lead/reviewer profiles; phone snapshots omit their configuration folders. Shared workflow UI renders persisted delegation plans and per-task phases. New host role/mode choices require pairing again to grant that team.

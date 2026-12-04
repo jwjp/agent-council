@@ -11,6 +11,8 @@ The separate Tauri application in `mobile/` reuses the React companion UI and th
 
 The Rust bridge permits only companion operations, pins the HTTPS origin from the link, verifies certificates, denies redirects and bounds JSON/SSE. Cookies stay in native memory/storage, never JS/localStorage. No administrator bearer token is used. Native external HTTPS links open the system browser.
 
+The shared phone UI can browse and `@`-select approved project files. `mobile_request` permits the companion `/files/list` and `/files/fingerprint` routes; the host persists selection fingerprints with the draft and validates supplied content hashes at job acceptance (metadata fallback above 16 MiB). Desktop/browser checks do not establish physical iPhone or Android rendering.
+
 | Native command | Scope |
 | --- | --- |
 | `mobile_pair` | HTTPS invitation link + device name; pending approval remains in memory |

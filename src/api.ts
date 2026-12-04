@@ -91,7 +91,7 @@ export async function api<T>(
     throw Error(data.error || `Request failed (${response.status})`);
   return data as T;
 }
-export function persistDraft(folder: string, text: string) {
+export function persistDraft(folder: string, text: string, attachments: { path: string; fingerprint: string }[] = []) {
   if (!runtime || !folder) return Promise.resolve();
   return fetch(runtime.url + "/v1/draft", {
     method: "PUT",
@@ -99,10 +99,13 @@ export function persistDraft(folder: string, text: string) {
       Authorization: "Bearer " + runtime.token,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ folder, text }),
+    body: JSON.stringify({ folder, text, attachments }),
     keepalive: true,
-  }).then((response) => {
-    if (!response.ok) throw Error("Could not save the draft.");
+  }).then(async (response) => {
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw Error(detail?.error || "Could not save the draft.");
+    }
   });
 }
 export function parseFrames(buffer: string): {
@@ -111,6 +114,31 @@ export function parseFrames(buffer: string): {
 } {
   const chunks = buffer.replace(/\r\n/g, "\n").split("\n\n");
   return { frames: chunks.slice(0, -1), rest: chunks.at(-1) || "" };
+}
+/** Largest incomplete event frame kept while waiting for its end (same as the companion). */
+export const MAX_EVENT_FRAME = 1024 * 1024;
+/**
+ * Decodes one SSE frame. A frame whose data is not valid JSON still reports its `id`, so
+ * the reader can move past it instead of reconnecting to the same broken frame forever.
+ */
+export function decodeFrame(frame: string): {
+  id?: number;
+  event?: Activity;
+} {
+  const lines = frame.split("\n");
+  const idLine = lines.filter((l) => l.startsWith("id:")).at(-1);
+  const parsedId = idLine ? Number(idLine.slice(3).trim()) : NaN;
+  const id = Number.isSafeInteger(parsedId) ? parsedId : undefined;
+  const data = lines
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trimStart())
+    .join("\n");
+  if (!data) return { id };
+  try {
+    const event = JSON.parse(data) as Activity;
+    if (event && typeof event.id === "number") return { id: event.id, event };
+  } catch {}
+  return { id };
 }
 export async function subscribe(
   after: number,
@@ -140,18 +168,14 @@ export async function subscribe(
           const parsed = parseFrames(buffer);
           buffer = parsed.rest;
           for (const frame of parsed.frames) {
-            const data = frame
-              .split("\n")
-              .filter((l) => l.startsWith("data:"))
-              .map((l) => l.slice(5).trimStart())
-              .join("\n");
-            if (!data) continue;
-            const event: Activity = JSON.parse(data);
-            if (event.id > cursor) {
-              cursor = event.id;
-              onEvent(event);
-            }
+            const { id, event } = decodeFrame(frame);
+            if (id === undefined || id <= cursor) continue;
+            cursor = id;
+            if (event) onEvent(event);
           }
+          // Reconnecting resumes after the last complete event, so memory stays bounded.
+          if (buffer.length > MAX_EVENT_FRAME)
+            throw Error("Event frame exceeds the size limit.");
         }
       } finally {
         await reader.cancel().catch(() => {});

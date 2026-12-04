@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use council_core::{Event, Job, Message, AGENTS, VERSION};
+pub use council_core::{Event, EvidenceMode, Job, Message, AGENTS, VERSION};
 pub fn home() -> String {
     crate::platform::home().to_string_lossy().into_owned()
 }
@@ -35,6 +35,8 @@ pub struct Settings {
     pub folder: String,
     pub coder: Option<String>,
     pub reviewers: Vec<String>,
+    pub execution_mode: String,
+    pub workers: Vec<String>,
     #[serde(alias = "claude_profiles")]
     pub agent_profiles: Vec<AgentProfile>,
     pub references: Vec<String>,
@@ -49,6 +51,8 @@ impl Default for Settings {
             folder: home(),
             coder: Some("claude".into()),
             reviewers: vec![],
+            execution_mode: "review".into(),
+            workers: vec![],
             agent_profiles: vec![],
             references: vec![],
             language: "English".into(),
@@ -163,6 +167,22 @@ impl Settings {
         self.reviewers.retain(|a| Some(a) != self.coder.as_ref());
         let mut seen = std::collections::HashSet::new();
         self.reviewers.retain(|a| seen.insert(a.clone()));
+        anyhow::ensure!(
+            ["review", "delegate"].contains(&self.execution_mode.as_str()),
+            "Unknown execution mode."
+        );
+        anyhow::ensure!(self.workers.iter().all(|a| known(a)), "Unknown worker.");
+        let mut workers = HashSet::new();
+        self.workers
+            .retain(|a| Some(a) != self.coder.as_ref() && workers.insert(a.clone()));
+        anyhow::ensure!(
+            !self.workers.iter().any(|a| self.reviewers.contains(a)),
+            "Workers and independent reviewers must be different agents."
+        );
+        anyhow::ensure!(
+            self.execution_mode != "delegate" || self.coder.is_some(),
+            "Delegation mode requires a lead agent."
+        );
         for reference in &mut self.references {
             anyhow::ensure!(
                 std::path::Path::new(reference).is_dir(),
@@ -197,6 +217,37 @@ pub fn folder_key(path: &str) -> String {
         path.to_owned()
     }
 }
+// Drafts live in SQLite, not in the project. Retain their identity after a folder disappears.
+pub fn draft_storage_key(folder: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        folder.len() <= 4096
+            && Path::new(folder).is_absolute()
+            && !folder.chars().any(char::is_control),
+        "Enter an absolute project folder for the draft."
+    );
+    let resolved = match canonical(folder) {
+        Ok(path) => path,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            anyhow::ensure!(
+                !Path::new(folder)
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir)),
+                "Invalid draft folder."
+            );
+            Path::new(folder)
+                .components()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .into_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(format!("draft:{}", folder_key(&resolved)))
+}
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -204,6 +255,33 @@ pub fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_identity_survives_project_removal() {
+        let project = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&project).unwrap();
+        let folder = canonical(project.to_str().unwrap()).unwrap();
+        let key = draft_storage_key(&folder).unwrap();
+        std::fs::remove_dir(&project).unwrap();
+        assert_eq!(draft_storage_key(&folder).unwrap(), key);
+        assert!(draft_storage_key("relative/project").is_err());
+        assert!(draft_storage_key(&format!("{folder}/../missing")).is_err());
+    }
+    #[test]
+    fn delegation_roles_and_legacy_defaults_are_validated() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        s.folder = std::env::current_dir().unwrap().to_string_lossy().into();
+        assert_eq!(s.execution_mode, "review");
+        assert!(s.workers.is_empty());
+        s.execution_mode = "delegate".into();
+        s.coder = None;
+        assert!(s.validate().is_err());
+        s.coder = Some("claude".into());
+        s.workers = vec!["grok".into()];
+        s.reviewers = vec!["grok".into()];
+        assert!(s.validate().is_err());
+        s.reviewers.clear();
+        assert!(s.validate().is_ok());
+    }
 
     #[test]
     fn project_identity_obeys_platform_case_rules() {

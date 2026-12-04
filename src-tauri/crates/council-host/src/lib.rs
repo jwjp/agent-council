@@ -2,6 +2,8 @@
 mod agent_accounts;
 mod changes;
 pub mod companion;
+mod delegation;
+mod delegation_workspace;
 pub mod engine;
 pub mod files;
 pub mod model;

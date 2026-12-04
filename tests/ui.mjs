@@ -8,6 +8,7 @@ import {
   existsSync,
   readFileSync,
   rmSync,
+  rmdirSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -63,6 +64,12 @@ try {
     GROK_HOME: join(root, ".grok"),
     PATH: bin + ";" + process.env.PATH,
   };
+  if (process.argv[2]) {
+    const startHost = spawnSync(resolve(process.argv[2]), ["--ensure-server"], {
+      env, windowsHide: true, stdio: "ignore", timeout: 15000,
+    });
+    assert.equal(startHost.status, 0, "Explicit isolated UI host could not start");
+  }
   try {
     await fetch("http://127.0.0.1:1420");
     throw Error(
@@ -81,7 +88,7 @@ try {
   web.stderr.on("data", (b) => (output += b));
   for (let i = 0; i < 100; i++) {
     try {
-      if ((await fetch("http://127.0.0.1:1420")).ok) break;
+      if ((await fetch("http://127.0.0.1:1420", { signal: AbortSignal.timeout(3000) })).ok) break;
     } catch {}
     if (web.exitCode !== null) throw Error(output);
     await pause(100);
@@ -197,14 +204,18 @@ try {
   await accountPanel
     .getByRole("button", { name: "Connect", exact: true })
     .click();
-  await page.locator(".agent-choice").filter({ hasText: "Claude Code 2" }).click();
+  await page
+    .locator(".agent-choice")
+    .filter({ hasText: "Claude Code 2" })
+    .click();
   await expect(
     page.locator(".review-choice").filter({ hasText: "Claude Code 2" }),
   ).toBeDisabled();
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Claude Code 2 usage", exact: true }).locator(".quota-name"),
-  ).toHaveText("Claude Code 2");
+  await expect(page.getByRole("button", { name: "Choose lead agent", exact: true })).toContainText("Claude Code 2");
+  await page.locator(".usage-toggle").click();
+  await expect(page.getByRole("region", { name: "Account usage" }).getByRole("button", { name: /Claude Code 2/ })).toContainText("Claude Code 2");
+  await page.getByRole("button", { name: "Close usage" }).click();
   const profileId = (await req("/state")).settings.coder;
   assert.match(profileId, /^claude-[0-9a-f]{32}$/);
   assert.equal((await req("/state")).agent_labels[profileId], "Claude Code 2");
@@ -214,7 +225,9 @@ try {
   await expect(
     accountPanel.getByText("extra-fixture@example.invalid", { exact: true }),
   ).toBeVisible();
-  await expect(accountPanel.getByText("Claude Code 2", { exact: true })).toBeVisible();
+  await expect(
+    accountPanel.getByText("Claude Code 2", { exact: true }),
+  ).toBeVisible();
   await page.screenshot({ path: ".runtime-test/ui-claude-profile-name.png" });
   await accountPanel.getByText("Claude Code 2", { exact: true }).click();
   await accountPanel
@@ -223,9 +236,10 @@ try {
   await accountPanel.getByLabel("Display name").fill("Studio Claude");
   await accountPanel.getByRole("button", { name: "Done", exact: true }).click();
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Studio Claude usage", exact: true }),
-  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Choose lead agent", exact: true })).toContainText("Studio Claude");
+  await page.locator(".usage-toggle").click();
+  await expect(page.getByRole("region", { name: "Account usage" }).getByRole("button", { name: /Studio Claude/ })).toBeVisible();
+  await page.getByRole("button", { name: "Close usage" }).click();
   assert.equal((await req("/state")).settings.coder, profileId);
   pass(
     "Renaming a Claude account preserves its participant ID and selected role",
@@ -354,6 +368,45 @@ try {
   await expect(input).toHaveValue("한글 입력 중");
   await page.unroute("**/v1/settings");
   pass("A delayed settings response does not overwrite newly typed text");
+  await page.getByRole("button", { name: "Browse project files" }).click();
+  const projectFiles = page.getByRole("region", { name: "Project files" });
+  await expect(
+    projectFiles.getByRole("button", { name: "main.rs", exact: true }),
+  ).toBeVisible();
+  await projectFiles
+    .getByRole("button", { name: "Add to request: main.rs" })
+    .click();
+  await expect(input).toHaveValue(/@\{main\.rs\}/);
+  await expect(
+    page.getByRole("button", { name: "Remove file: main.rs" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Remove file: main.rs" }).click();
+  await expect(input).not.toHaveValue(/@\{main\.rs\}/);
+  await projectFiles
+    .getByRole("button", { name: "main.rs", exact: true })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "File preview" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Close file" }).click();
+  await page.screenshot({ path: ".runtime-test/ui-project-files.png" });
+  await projectFiles.getByRole("button", { name: "Close" }).click();
+  await input.fill("Fix @ma");
+  await expect(
+    page
+      .getByRole("listbox", { name: "Project files" })
+      .getByRole("option", { name: /main.rs/ }),
+  ).toBeVisible();
+  await input.press("Enter");
+  await expect(input).toHaveValue("Fix @{main.rs}");
+  await expect.poll(async () => (await req("/state")).draft_attachments?.[0]?.fingerprint).toMatch(/^sha256:/);
+  await page.reload();
+  await expect(input).toHaveValue("Fix @{main.rs}");
+  await expect(page.getByRole("button", { name: "Remove file: main.rs" })).toBeVisible();
+  pass(
+    "Project browser previews and inserts files; @ search selects a scoped file without sending",
+  );
+  await input.fill("한글 입력 중");
   await input.dispatchEvent("compositionstart");
   await input.dispatchEvent("keydown", {
     key: "Enter",
@@ -364,11 +417,18 @@ try {
   await input.dispatchEvent("compositionend", { data: "한글 입력 중" });
   await input.press("Shift+Enter");
   await expect(input).toHaveValue("한글 입력 중\n");
+  await input.fill("first line second line");
+  await input.evaluate((el) => el.setSelectionRange(10, 11));
+  await input.press("Alt+Enter");
+  await expect(input).toHaveValue("first line\nsecond line");
+  assert.equal((await req("/state")).messages.length, 0);
+  await expect.poll(() => req("/state").then((s) => s.draft)).toBe("first line\nsecond line");
+  await input.fill("한글 입력 중\n");
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await expect(input).toHaveValue("한글 입력 중\n");
   pass(
-    "IME Enter does not send; Shift+Enter and focus changes preserve the draft",
+    "IME Enter does not send; Shift/Alt+Enter preserve caret, draft and focus changes",
   );
   await page.reload();
   await expect(
@@ -388,6 +448,27 @@ try {
   await expect(
     page.getByText("Engine connected", { exact: true }),
   ).toBeVisible();
+  await page.locator(".composer textarea").fill("LIVE_PROGRESS");
+  await page.locator(".composer textarea").press("Enter");
+  await page.locator(".agent-pane select").first().selectOption("claude");
+  const liveProgress = page
+    .locator(".agent-pane")
+    .first()
+    .getByRole("article", { name: "Live progress" });
+  await expect(liveProgress).toContainText(
+    "Inspecting the selected files. Checking the relevant tests.",
+    { timeout: 2500 },
+  );
+  assert.equal((await req("/state")).job.status, "running");
+  await page.screenshot({ path: ".runtime-test/ui-live-progress.png" });
+  writeFileSync(join(project, "release-live-progress.txt"), "continue");
+  await expect(liveProgress).toHaveCount(0, { timeout: 20000 });
+  await expect(
+    page.getByRole("region", { name: "Council progress" }),
+  ).toContainText("Ready for your next step", { timeout: 20000 });
+  pass(
+    "Public progress streams into the result pane before completion, including a final delta followed by silence",
+  );
   await page.locator(".composer textarea").fill("SMOOTH_PROGRESS");
   await page.locator(".composer textarea").press("Enter");
   const progress = page.getByRole("region", { name: "Council progress" });
@@ -426,9 +507,15 @@ try {
   pass(
     "New discussion results do not pull a reader away from an earlier review",
   );
-  const git = spawnSync("git", ["init", "-q"], { cwd: project, encoding: "utf8" });
+  const git = spawnSync("git", ["init", "-q"], {
+    cwd: project,
+    encoding: "utf8",
+  });
   assert.equal(git.status, 0, git.stderr);
-  writeFileSync(join(project, "fixture-implementation.txt"), "before this run\n");
+  writeFileSync(
+    join(project, "fixture-implementation.txt"),
+    "before this run\n",
+  );
   await page.locator(".composer textarea").fill("IMPLEMENT_REVIEW_FIX");
   await page.locator(".composer textarea").press("Enter");
   await expect(page.locator(".current-request")).toContainText(
@@ -442,7 +529,16 @@ try {
   );
   assert.equal(s.messages.filter((m) => m.stage === "refinement").length, 1);
   assert.equal(s.messages.filter((m) => m.stage === "verification").length, 2);
-  const finalReport = page.locator(".pane-report").filter({ hasText: /Final report/i });
+  assert.ok(s.job_usage.some((row) => row.stage === "refinement"));
+  await expect(page.locator(".job-tokens, .job-comparison, .evidence-mode, .context-notice")).toHaveCount(0);
+  await expect(page.getByRole("combobox", { name: "Evidence transfer mode" })).toHaveCount(0);
+  assert.equal(s.job.fresh_context, false);
+  assert.equal(s.job.evidence_mode, "compact");
+  await page.screenshot({ path: ".runtime-test/ui-clean-results.png" });
+  pass("Completed work keeps results and progress without experimental metrics or controls");
+  const finalReport = page
+    .locator(".pane-report")
+    .filter({ hasText: /Final report/i });
   await expect(finalReport).toBeVisible();
   await expect(finalReport).toContainText(
     "Lead 1/1 responded · Individual review 2/2 responded",
@@ -452,7 +548,9 @@ try {
     "Real UI runs lead → parallel review → one correction → recheck → conference → report",
   );
   await page.getByText("Changes from this run", { exact: true }).click();
-  await page.getByRole("button", { name: /fixture-implementation.txt Modified/ }).click();
+  await page
+    .getByRole("button", { name: /fixture-implementation.txt Modified/ })
+    .click();
   const diff = page.getByLabel("File diff", { exact: true });
   await expect(diff).toContainText("-before this run");
   await expect(diff).toContainText("+corrected");
@@ -521,9 +619,11 @@ try {
   await page.getByRole("button", { name: "Split view", exact: true }).click();
   pass("Conversation and split view switch separately");
   await page.screenshot({ path: ".runtime-test/ui-split.png" });
+  let usageAppearance = "dark";
   await page.route("**/v1/state", async (route) => {
     const response = await route.fetch();
     const data = await response.json();
+    data.settings.appearance = usageAppearance;
     data.limits.claude = {
       status: "ok",
       windows: [
@@ -532,6 +632,11 @@ try {
       ],
       source: "Test fixture",
     };
+    data.limits.grok = {
+      status: "ok", windows: [{label: "Weekly", used: 0, reset: Date.now() / 1000 + 86400}],
+      percent_basis: "weekly_zero_usage", source: "Test fixture",
+    };
+    data.limits.gemini = {status: "signed_out", windows: [], source: "Test fixture"};
     data.settings.agent_profiles = Array.from({ length: 4 }, (_, i) => ({
       name: `claude-quota-${i}`,
       config_dir: project,
@@ -557,9 +662,7 @@ try {
     await route.fulfill({ response, json: data });
   });
   await page.reload();
-  await expect(
-    page.locator(".quota-strip").getByRole("button", { name: /Claude Code/ }),
-  ).toContainText("79%");
+  await expect(page.locator(".quota-strip")).toHaveCount(0);
   await page.locator(".usage-toggle").click();
   const usage = page.getByRole("region", { name: "Account usage" });
   await expect(usage.locator(".usage-agent-heading")).toHaveCount(10);
@@ -570,32 +673,54 @@ try {
   await expect(
     usage.getByRole("button", { name: /Claude account 1/ }),
   ).toContainText("Awaiting CLI");
-  const reading = usage.getByRole("button", { name: /Claude Code/ }).locator(".usage-reading");
-  const meter = await reading.locator(".window-meter").boundingBox();
+  const reading = usage
+    .getByRole("button", { name: /Claude Code/ })
+    .locator(".usage-reading");
+  await expect(reading.locator(".window-meter")).toHaveCount(0);
+  await expect(usage.locator(".usage-columns")).toHaveCount(0);
+  await expect(usage.locator("footer")).toHaveCount(0);
   const rate = await reading.locator("strong").boundingBox();
-  assert.ok(meter && rate);
-  assert.ok(Math.abs(meter.y + meter.height / 2 - rate.y - rate.height / 2) < 2);
+  assert.ok(rate);
+  const popup = await usage.boundingBox();
+  assert.ok(popup && popup.width <= 332 && popup.height < 465);
+  await expect(page.locator(".quota-strip .tiny-meter")).toHaveCount(0);
+  await expect(page.locator(".quota-strip").getByRole("button", {name: /Gemini/})).toHaveCount(0);
+  await expect(usage.getByRole("button", { name: /Grok/ })).toContainText("0%");
   await page.screenshot({ path: ".runtime-test/ui-usage-overview.png" });
+  usageAppearance = "light";
+  await page.reload();
+  await page.locator(".usage-toggle").click();
+  await expect.poll(() => usage.locator(".usage-account strong").first().evaluate((el) => getComputedStyle(el).color)).toBe("rgb(48, 52, 60)");
+  await page.screenshot({ path: ".runtime-test/ui-usage-light.png" });
+  await page.setViewportSize({ width: 340, height: 700 });
+  const compactBounds = await usage.boundingBox();
+  assert.ok(compactBounds && compactBounds.x >= 0 && compactBounds.x + compactBounds.width <= 341 && compactBounds.y >= 0);
+  await page.screenshot({ path: ".runtime-test/ui-usage-narrow.png" });
+  await page.setViewportSize({ width: 1180, height: 820 });
+  usageAppearance = "dark";
+  await page.reload();
+  await page.locator(".usage-toggle").click();
+  await usage.getByRole("button", { name: /Grok/ }).click();
+  await expect(usage.locator(".usage-detail")).toContainText("matching billing periods");
+  await page.screenshot({ path: ".runtime-test/ui-usage-grok.png" });
   await usage.getByRole("button", { name: /Claude account 1/ }).click();
   await expect(usage.locator(".usage-detail")).toContainText(
     "during a run with this account",
   );
   await usage.getByRole("button", { name: "Close usage" }).click();
   pass("Ten accounts use compact rows and only one detail is expanded");
-  await page
-    .locator(".quota-strip")
-    .getByRole("button", { name: /Claude Code/ })
-    .click();
+  await page.locator(".usage-toggle").click();
+  await page.getByRole("region", {name: "Account usage"}).getByRole("button", { name: /Claude Code/ }).click();
   await expect(
     page
       .locator(".usage-agent")
-      .filter({ hasText: "Claude Code" })
+      .filter({ has: page.getByRole("button", { name: /Claude Code/ }) })
       .locator(".usage-detail"),
   ).toBeVisible();
   await expect(page.locator(".usage-detail")).toContainText("44% used");
   await expect(page.locator(".usage-detail")).toContainText("79% used");
   pass(
-    "Account quota and direct agent drill-down are distinct from project tokens",
+    "Usage menu retains full account limits and separate project tokens without footer agent rows",
   );
   await page.screenshot({ path: ".runtime-test/ui-usage.png" });
   await page.keyboard.press("Escape");
@@ -604,8 +729,12 @@ try {
     .locator(".pane-report")
     .filter({ hasText: "Scrollable review" });
   const reportScroll = reportPane.locator("..");
-  await expect(reportPane.getByRole("heading", { name: "Scrollable review" })).toBeInViewport();
-  await expect(reportPane.getByText("Verification:", { exact: true })).toBeInViewport();
+  await expect(
+    reportPane.getByRole("heading", { name: "Scrollable review" }),
+  ).toBeInViewport();
+  await expect(
+    reportPane.getByText("Verification:", { exact: true }),
+  ).toBeInViewport();
   assert.equal(await reportScroll.evaluate((el) => el.scrollTop), 0);
   await page.screenshot({ path: ".runtime-test/ui-report-summary.png" });
   pass("A long final report opens at its summary");
@@ -660,15 +789,212 @@ try {
     request_id: "ui-compact-report",
   });
   const shortReport = page.locator(".agent-pane").last();
-  const reviewDetails = shortReport.getByText("Review details", { exact: true });
-  const supportingEvidence = shortReport.getByText("The reviewer checked the file.", { exact: false });
-  await expect(shortReport.getByText("The status changed to ready.", { exact: true })).toBeVisible({ timeout: 15000 });
+  const reviewDetails = shortReport.getByText("Review details", {
+    exact: true,
+  });
+  const supportingEvidence = shortReport.getByText(
+    "The reviewer checked the file.",
+    { exact: false },
+  );
+  await expect(
+    shortReport.getByText("The status changed to ready.", { exact: true }),
+  ).toBeVisible({ timeout: 15000 });
   await expect(reviewDetails).toBeVisible();
   await expect(supportingEvidence).toBeHidden();
   await page.screenshot({ path: ".runtime-test/ui-compact-report.png" });
   await reviewDetails.click();
   await expect(supportingEvidence).toBeVisible();
-  pass("Short requests show the answer first and expand the review evidence on demand");
+  pass(
+    "Short requests show the answer first and expand the review evidence on demand",
+  );
+  await req(
+    "/settings",
+    {
+      ...(await req("/state")).settings,
+      coder: "claude",
+      workers: [],
+      execution_mode: "review",
+      permissions: "coder",
+      reviewers: [],
+    },
+    "PUT",
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Agents", exact: true }).click();
+  await page
+    .getByRole("combobox", { name: "Execution mode" })
+    .selectOption("delegate");
+  const workers = page.locator(".worker-team");
+  await workers
+    .locator("button")
+    .filter({ has: page.getByText("Grok", { exact: true }) })
+    .click();
+  await workers
+    .locator("button")
+    .filter({ has: page.getByText("Codex", { exact: true }) })
+    .click();
+  await page.screenshot({ path: ".runtime-test/ui-delegation-settings.png" });
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Agent team", exact: true }),
+  ).toBeHidden();
+  await expect
+    .poll(async () => (await req("/state")).settings.workers)
+    .toEqual(["grok", "codex"]);
+  writeFileSync(join(project, "fixture-gate-path.txt"), project);
+  await page.locator(".composer textarea").fill("DELEGATE_WAIT");
+  await page.locator(".composer textarea").press("Enter");
+  const plan = page.locator(".delegation-plan");
+  await expect(plan).toContainText("Grok · Running", { timeout: 15000 });
+  await expect(plan).toContainText("Codex · Waiting");
+  await page.reload();
+  await expect(plan).toContainText("Grok · Running");
+  await page.setViewportSize({ width: 1180, height: 900 });
+  await page.screenshot({ path: ".runtime-test/ui-delegation.png" });
+  writeFileSync(join(project, "release-delegation.txt"), "continue");
+  await expect(
+    page.getByRole("region", { name: "Council progress" }),
+  ).toContainText("Ready for your next step", { timeout: 20000 });
+  await expect(plan).toContainText("Grok · Applied");
+  await expect(plan).toContainText("Codex · Applied");
+  assert.match(
+    readFileSync(join(project, "README.md"), "utf8"),
+    /Updated by Grok/,
+  );
+  assert.match(
+    readFileSync(join(project, "WORKER_TEST.md"), "utf8"),
+    /Verified by Codex/,
+  );
+  pass(
+    "Delegation settings persist, assignments survive reload, and sequential workers produce the requested files",
+  );
+  await page.locator(".composer textarea").fill("DELEGATE_PARALLEL_UI");
+  await page.locator(".composer textarea").press("Enter");
+  await expect(plan).toContainText("Grok · Running", { timeout: 15000 });
+  await expect(plan).toContainText("Codex · Running");
+  await expect(plan).toContainText("Grok · Waiting");
+  await expect(page.locator(".workflow-count")).toContainText("0/3");
+  assert.ok(!existsSync(join(project, "PARALLEL_A.md")));
+  await page.reload();
+  await expect(plan).toContainText("Codex · Running");
+  await expect(plan).toContainText("Grok · Running");
+  await page.screenshot({ path: ".runtime-test/ui-delegation-parallel.png" });
+  writeFileSync(join(project, "release-parallel.txt"), "continue");
+  await expect(page.getByRole("region", { name: "Council progress" })).toContainText("Ready for your next step", { timeout: 20000 });
+  await expect(plan).toContainText("Codex · Applied");
+  assert.ok(existsSync(join(project, "PARALLEL_C.md")));
+  pass("Independent workers run together in separate copies, preserve progress on reload, apply in order and release dependent work");
+  rmSync(join(project, "release-parallel.txt"), { force: true });
+  await page.locator(".composer textarea").fill("DELEGATE_PARALLEL_BLOCKED");
+  await page.locator(".composer textarea").press("Enter");
+  await expect(plan).toContainText("Codex · Running", { timeout: 15000 });
+  await expect(plan).toContainText("Grok · Running");
+  writeFileSync(join(project, "release-parallel.txt"), "continue");
+  await expect.poll(async () => (await req("/state")).job.status).toBe("failed");
+  await expect(plan).toContainText("Grok · Blocked");
+  await expect(plan).toContainText("Codex · Stopped");
+  await page.locator(".agent-pane select").first().selectOption("codex");
+  await expect(page.locator(".agent-pane").first()).toContainText("Stopped after another task could not complete");
+  await expect(page.locator(".agent-pane").first()).toContainText("Stopped because task 1");
+  await expect(page.locator(".agent-pane").first().locator(".agent-problem strong")).toBeInViewport();
+  await page.screenshot({ path: ".runtime-test/ui-delegation-blocked.png" });
+  pass("Blocked work and its cancelled peer show distinct statuses and a persisted cause in results");
+  // Emulate the old host's event-only cancellation without rewriting saved user history.
+  await page.route("**/v1/state", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.messages = body.messages.filter((m) => !(m.role === "codex" && m.stage === "error"));
+    for (const e of body.activity) {
+      if (e.agent === "codex" && e.stage === "delegate:2") {
+        if (e.kind === "error") { e.text = "Cancelled. Local working copy: fixture"; e.data = null; }
+        if (e.kind === "phase" && e.text === "Stopped") e.text = "Failed";
+      }
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await page.reload();
+  await page.locator(".agent-pane select").first().selectOption("codex");
+  await expect(page.locator(".agent-pane").first()).toContainText("Stopped after another task could not complete");
+  await expect(page.locator(".agent-pane").first()).toContainText("Cancelled. Local working copy: fixture");
+  await expect(page.locator(".agent-pane").first().locator(".pane-empty")).toHaveCount(0);
+  await expect(page.locator(".agent-pane").first().locator(".agent-problem strong")).toBeInViewport();
+  await page.screenshot({ path: ".runtime-test/ui-delegation-legacy-error.png" });
+  await page.unroute("**/v1/state");
+  pass("Historical error-only cancellations remain visible after reload instead of an empty result pane");
+  const vanished = join(root, "vanished-project"),
+    replacement = join(root, "replacement-project");
+  mkdirSync(vanished);
+  mkdirSync(replacement);
+  await req(
+    "/settings",
+    { ...(await req("/state")).settings, folder: vanished },
+    "PUT",
+  );
+  await page.reload();
+  const recoveryInput = page.locator(".composer textarea");
+  await recoveryInput.fill("사라진 프로젝트의 초안");
+  await expect
+    .poll(async () => (await req("/state")).draft)
+    .toBe("사라진 프로젝트의 초안");
+  rmdirSync(vanished);
+  await page.reload();
+  await expect(page.locator(".project-unavailable")).toContainText(
+    "project folder is unavailable",
+  );
+  await expect(recoveryInput).toHaveValue("사라진 프로젝트의 초안");
+  await recoveryInput.fill("사라진 프로젝트의 수정된 초안");
+  await expect
+    .poll(async () => (await req("/state")).draft)
+    .toBe("사라진 프로젝트의 수정된 초안");
+  await page.screenshot({ path: ".runtime-test/ui-missing-project.png" });
+  page.once("dialog", (dialog) => dialog.accept(replacement));
+  await page.locator(".breadcrumb").click();
+  await expect
+    .poll(async () => (await req("/state")).settings.folder)
+    .toBe(replacement);
+  await expect(page.locator(".project-unavailable")).toHaveCount(0);
+  await expect(page.locator(".error-banner")).toHaveCount(0);
+  await expect(recoveryInput).toHaveValue("");
+  mkdirSync(vanished);
+  page.once("dialog", (dialog) => dialog.accept(vanished));
+  await page.locator(".breadcrumb").click();
+  await expect(recoveryInput).toHaveValue("사라진 프로젝트의 수정된 초안");
+  await page.screenshot({ path: ".runtime-test/ui-project-recovered.png" });
+  pass(
+    "A deleted project's draft survives typing, reload and choosing another existing folder; restoring the folder restores its draft",
+  );
+  await req("/settings", { ...(await req("/state")).settings, folder: project, coder: "claude", reviewers: [], workers: ["grok"], execution_mode: "delegate" }, "PUT");
+  await page.reload();
+  for (const request of ["CONTEXT_OPTIONS", "CONTEXT_ALL"]) {
+    const sendControl = page.getByRole("button", { name: "Send", exact: true });
+    await expect(sendControl).toBeVisible();
+    await page.locator(".composer textarea").fill(request);
+    await expect(sendControl).toBeEnabled();
+    await page.locator(".composer textarea").press("Enter");
+    await expect.poll(async () => { const job = (await req("/state")).job; return job?.request === request ? job.status : "pending"; }, { timeout: 15000 }).toBe("done");
+    const snapshot = await req("/state");
+    assert.equal(snapshot.job.fresh_context, false);
+    assert.equal(snapshot.job.evidence_mode, "compact");
+    if (request === "CONTEXT_ALL") assert.ok(snapshot.messages.some((m) => m.text.includes("All three prior options are available")));
+    await expect(page.locator(".job-tokens, .job-comparison, .evidence-mode, .context-notice")).toHaveCount(0);
+  }
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await page.screenshot({ path: ".runtime-test/ui-clean-conversation.png" });
+  pass("Follow-up requests retain prior numbered options without experiment controls");
+  await req("/settings", { ...(await req("/state")).settings, language: "한국어", appearance: "light" }, "PUT");
+  await page.setViewportSize({ width: 1180, height: 900 });
+  await page.reload();
+  await expect(page.getByText("엔진 연결됨", { exact: true })).toBeVisible();
+  await expect(page.getByText("작업별 토큰·검토 지표", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("이전 작업과 비교", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("이번만 새 문맥", { exact: true })).toHaveCount(0);
+  await page.screenshot({ path: ".runtime-test/ui-clean-korean.png" });
+  await page.setViewportSize({ width: 760, height: 740 });
+  const composerBounds = await page.locator(".composer").boundingBox();
+  assert.ok(composerBounds && composerBounds.x >= 0 && composerBounds.x + composerBounds.width <= 761);
+  await expect(page.getByRole("button", { name: "보내기", exact: true })).toBeVisible();
+  await page.screenshot({ path: ".runtime-test/ui-clean-narrow.png" });
+  pass("Korean and narrow layouts keep the composer clean and send control visible");
   assert.deepEqual(errors, [], "Unexpected browser exceptions");
   pass("No unhandled browser errors");
   console.log(`${checks} UI checks passed`);

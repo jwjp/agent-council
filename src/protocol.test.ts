@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseFrames } from "./api";
+import { decodeFrame, parseFrames } from "./api";
 import { windows, countdown, summaryWindow, percent } from "./quotas";
 import { linkKind } from "./links";
 describe("runtime event replay", () => {
@@ -9,6 +9,14 @@ describe("runtime event replay", () => {
     );
     expect(p.frames).toHaveLength(2);
     expect(p.rest).toBe("id: 13\ndata: {");
+  });
+  it("skips a malformed frame by its id instead of replaying it", () => {
+    expect(decodeFrame("id: 14\ndata: {broken")).toEqual({ id: 14 });
+    expect(decodeFrame(": ping")).toEqual({ id: undefined });
+    const ok = decodeFrame('id: 15\ndata: {"id":15,"text":"한글"}');
+    expect(ok.id).toBe(15);
+    expect(ok.event?.text).toBe("한글");
+    expect(decodeFrame("data: not json")).toEqual({ id: undefined });
   });
 });
 describe("quota semantics", () => {
