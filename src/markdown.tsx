@@ -21,21 +21,38 @@ export const MarkdownContent = memo(function MarkdownContent({
           key === "href" && linkKind(url) !== "blocked" ? url : ""
         }
         components={{
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              onClick={(e) => {
-                e.preventDefault();
-                if (href) {
-                  if (linkKind(href) === "file") onFile(href);
-                  else if (linkKind(href) === "web") onWeb(href);
-                }
-              }}
-            >
-              {children}
-              <ArrowUpRight size={11} />
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const kind = href ? linkKind(href) : "blocked";
+            const open = () => {
+              if (href && kind === "file") onFile(href);
+              else if (href && kind === "web") onWeb(href);
+            };
+            // Project file links carry no real href: middle-click, "open in new
+            // window" or a drag must not send a relative path to the page's own
+            // server or open an extra webview. They open only through onFile.
+            return (
+              <a
+                href={kind === "web" ? href : undefined}
+                role="link"
+                tabIndex={0}
+                title={kind === "file" ? href : undefined}
+                onClick={(e) => {
+                  e.preventDefault();
+                  open();
+                }}
+                onAuxClick={(e) => e.preventDefault()}
+                onKeyDown={(e) => {
+                  if (kind !== "web" && e.key === "Enter") {
+                    e.preventDefault();
+                    open();
+                  }
+                }}
+              >
+                {children}
+                <ArrowUpRight size={11} />
+              </a>
+            );
+          },
           table: ({ children }) => (
             <div className="table-scroll">
               <table>{children}</table>

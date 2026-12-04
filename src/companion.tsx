@@ -930,7 +930,16 @@ function CompanionApp() {
                 </p>
               </div>
             ) : (
-              messages.filter((m) => !(visibleIssue && m.stage === "error" && m.text === visibleIssue.event.text)).map((m, i) => (
+              <>
+              {!!snapshot?.messages_omitted && (
+                <p className="phone-omitted">
+                  {t(
+                    `${snapshot.messages_omitted} earlier messages are kept on the PC but not shown.`,
+                    `이전 메시지 ${snapshot.messages_omitted}개는 PC에 저장되어 있지만 표시하지 않습니다.`,
+                  )}
+                </p>
+              )}
+              {messages.filter((m) => !(visibleIssue && m.stage === "error" && m.text === visibleIssue.event.text)).map((m, i) => (
                 <article
                   key={i}
                   className={`phone-message ${m.role === "You" ? "from-you" : ""}`}
@@ -946,7 +955,8 @@ function CompanionApp() {
                   </div>
                   <ReportContent message={m} render={markdown} label={t("Review details", "검수 근거")} />
                 </article>
-              ))
+              ))}
+              </>
             )}
             {visibleIssue && (
               <article className="phone-message" role="status" ref={issueRef}>

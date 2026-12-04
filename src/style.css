@@ -846,6 +846,12 @@ h3 {
   max-width: 760px;
   margin: 0 auto;
 }
+.conversation-omitted {
+  margin: 0 0 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
 .user-message {
   display: flex;
   justify-content: flex-end;
@@ -964,6 +970,8 @@ h3 {
 .markdown a {
   color: var(--accent);
   text-underline-offset: 3px;
+  cursor: pointer;
+  text-decoration: underline;
 }
 .markdown a svg {
   display: inline;

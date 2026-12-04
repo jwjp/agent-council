@@ -14,6 +14,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Conversation window returned by `/state` and phone snapshots. Older messages
+/// stay stored; the count of omitted ones is reported alongside.
+const STATE_MESSAGES: usize = 300;
+const STATE_MESSAGE_BYTES: usize = 3_000_000;
 const SYNTHESIS_RULES: &str = "This stage synthesizes the supplied work, review and recheck evidence; it is not a new execution or independent review pass. Do not read files or run tools/tests again. Attribute checks to the agent who reported them, distinguish observed changes from claims, and explicitly state missing or conflicting evidence rather than inventing verification. Reports may be bounded excerpts; omitted details are not proof of success.";
 
 pub struct Engine {
@@ -97,12 +101,10 @@ impl Engine {
     ) -> Result<Value> {
         // Read the cursor first: concurrent new events will be replayed, never skipped.
         let cursor = self.store.cursor()?;
-        let messages = self.store.messages(&settings.folder)?;
-        let job = self
-            .store
-            .jobs()?
-            .into_iter()
-            .find(|j| folder_key(&j.folder) == folder_key(&settings.folder));
+        let (messages, messages_omitted) =
+            self.store
+                .recent_messages(&settings.folder, STATE_MESSAGES, STATE_MESSAGE_BYTES)?;
+        let job = self.store.latest_job(&settings.folder)?;
         let activity = job
             .as_ref()
             .map(|j| {
@@ -185,7 +187,7 @@ impl Engine {
             None => Value::Null,
         };
         Ok(
-            json!({"settings":settings,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
+            json!({"settings":settings,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"messages_omitted":messages_omitted,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
             "usage":self.store.get(&format!("usage:{}",folder_key(&settings.folder)))?.unwrap_or(json!({})),
             "limits":limits,"limit_errors":limit_errors,"version":VERSION}),
         )
@@ -255,18 +257,13 @@ impl Engine {
             !request_id.is_empty() && request_id.len() <= 128,
             "A request_id is required."
         );
-        let mut active = self.active.lock().unwrap();
         anyhow::ensure!(
             settings.execution_mode != "delegate" || settings.coder.is_some(),
             "Delegation requires a lead agent."
         );
-        anyhow::ensure!(
-            !self.maintenance.load(std::sync::atomic::Ordering::SeqCst),
-            "The engine is preparing an update. Reconnect after restart."
-        );
-        let jobs = self.store.jobs()?;
-        if let Some(job) = jobs.iter().find(|j| j.request_id == request_id) {
-            return Ok(job.clone());
+        // A retried request returns its accepted job before any slower check.
+        if let Some(job) = self.store.job_by_request_id(&request_id)? {
+            return Ok(job);
         }
         if draft_key.is_some() {
             let current = self.settings.lock().unwrap();
@@ -282,13 +279,6 @@ impl Engine {
                 }
             }
         }
-        anyhow::ensure!(
-            !jobs
-                .iter()
-                .any(|j| j.status == "running"
-                    && folder_key(&j.folder) == folder_key(&settings.folder)),
-            "A job is already running for this project."
-        );
         anyhow::ensure!(
             settings.coder.is_some() || !settings.reviewers.is_empty(),
             "Select a coder or at least one reviewer in Settings."
@@ -306,6 +296,20 @@ impl Engine {
         }
         let files =
             crate::files::attachments(&settings.folder, &settings.agent_profiles, &request, hints)?;
+        // Launcher probes and attachment hashing above can take seconds; hold the
+        // job registry lock only for the final admission check and acceptance.
+        let mut active = self.active.lock().unwrap();
+        anyhow::ensure!(
+            !self.maintenance.load(std::sync::atomic::Ordering::SeqCst),
+            "The engine is preparing an update. Reconnect after restart."
+        );
+        if let Some(job) = self.store.job_by_request_id(&request_id)? {
+            return Ok(job);
+        }
+        anyhow::ensure!(
+            !self.store.running_in(&settings.folder)?,
+            "A job is already running for this project."
+        );
         let setup = json!({"coder":settings.coder,"reviewers":settings.reviewers,"workers":settings.workers,"execution_mode":settings.execution_mode,"permissions":settings.permissions,"language":settings.language,"references":settings.references,"profiles":settings.agent_profiles.iter().map(|p|(&p.name,&p.config_dir,&p.display_name)).collect::<Vec<_>>()});
         let job = Job {
             id: uuid::Uuid::new_v4().to_string(),
@@ -366,6 +370,12 @@ impl Engine {
             let _ = engine.store.update_job(&done);
             engine.active.lock().unwrap().remove(&work.id);
             engine.event(&work, "", "done", &done.status, "", Value::Null);
+            let pruner = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = pruner.store.prune_events() {
+                    eprintln!("Cannot prune old job events: {error}");
+                }
+            });
             tokio::spawn(engine.refresh_limits());
         });
         Ok(job)
@@ -570,7 +580,7 @@ impl Engine {
         let history = if job.fresh_context {
             Vec::new()
         } else {
-            self.store.messages(&job.folder)?
+            self.store.recent_messages(&job.folder, 11, usize::MAX)?.0
         };
         let history = history.iter().rev().skip(1).take(10).collect::<Vec<_>>();
         let history = history
@@ -1200,12 +1210,15 @@ pub(crate) async fn read_limits(
     }
     process::hidden(&mut cmd);
     if name == "agy" {
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
-            cmd.args(["--output-format", "json", "-p", "/usage"])
-                .output(),
-        )
-        .await??;
+        cmd.args(["--output-format", "json", "-p", "/usage"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // The guard outlives the wait, so a timed-out probe's descendants are killed too.
+        let (child, _tree) = process::spawn_tree(&mut cmd)?;
+        let out =
+            tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
+                .await??;
         anyhow::ensure!(out.status.success(), "Antigravity usage unavailable");
         let result: Value = serde_json::from_slice(&out.stdout)?;
         anyhow::ensure!(
@@ -1218,7 +1231,7 @@ pub(crate) async fn read_limits(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn()?;
+    let (mut child, _tree) = process::spawn_tree(&mut cmd)?;
     let result=tokio::time::timeout(std::time::Duration::from_secs(15),async {
         let mut stdin=child.stdin.take().unwrap();let mut lines=crate::process::BoundedLines::new(BufReader::new(child.stdout.take().unwrap()),crate::process::MAX_CLI_LINE);
         stdin.write_all(format!("{}\n",json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent_council","version":VERSION}}})).as_bytes()).await?;

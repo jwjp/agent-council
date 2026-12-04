@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { decodeFrame, parseFrames } from "./api";
+import { decodeFrame, parseFrames, EventFrameReader, MAX_EVENT_FRAME } from "./api";
 import { windows, countdown, summaryWindow, percent } from "./quotas";
 import { linkKind } from "./links";
 describe("runtime event replay", () => {
@@ -17,6 +17,39 @@ describe("runtime event replay", () => {
     expect(ok.id).toBe(15);
     expect(ok.event?.text).toBe("한글");
     expect(decodeFrame("data: not json")).toEqual({ id: undefined });
+  });
+});
+describe("bounded event frames", () => {
+  const big = (id: number) =>
+    `id: ${id}\ndata: ${JSON.stringify({ id, text: "x".repeat(MAX_EVENT_FRAME + 100) })}\n\n`;
+  const small = (id: number) => `id: ${id}\ndata: {"id":${id}}\n\n`;
+  const feed = (chunks: string[]) => {
+    const reader = new EventFrameReader();
+    const frames: string[] = [];
+    const skipped: number[] = [];
+    for (const chunk of chunks) {
+      const out = reader.push(chunk);
+      frames.push(...out.frames);
+      skipped.push(...out.skipped);
+    }
+    return { ids: frames.map((f) => decodeFrame(f).id), skipped };
+  };
+  it("skips an oversized frame the same way whole or split", () => {
+    const text = small(1) + big(2) + small(3);
+    const whole = feed([text]);
+    const split = feed(text.match(/[\s\S]{1,65536}/g)!);
+    const tiny = feed([text.slice(0, 40), text.slice(40, 900_000), text.slice(900_000)]);
+    for (const result of [whole, split, tiny])
+      expect(result).toEqual({ ids: [1, 3], skipped: [2] });
+  });
+  it("finds the frame end across a CRLF chunk boundary while skipping", () => {
+    const text = big(5).replace(/\n/g, "\r\n") + small(6);
+    const cut = text.indexOf("\r\n\r\n", 20) + 3;
+    expect(feed([text.slice(0, cut), text.slice(cut)])).toEqual({ ids: [6], skipped: [5] });
+  });
+  it("rejects non-finite payload ids", () => {
+    expect(decodeFrame('data: {"id":1e400}')).toEqual({ id: undefined });
+    expect(decodeFrame('data: {"id":1.5}')).toEqual({ id: undefined });
   });
 });
 describe("quota semantics", () => {

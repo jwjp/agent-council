@@ -42,13 +42,23 @@ impl IntoResponse for ApiError {
         (self.0, Json(json!({"error":self.1}))).into_response()
     }
 }
+/// Compares secrets without stopping at the first differing byte, so response
+/// timing does not reveal how much of a guessed token was correct.
+fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = given.len() ^ expected.len();
+    for (i, byte) in expected.iter().enumerate() {
+        diff |= usize::from(given.get(i).copied().unwrap_or(0) ^ byte);
+    }
+    diff == 0
+}
 async fn auth(State(s): State<Server>, req: Request, next: Next) -> Response {
-    if req
+    let expected = format!("Bearer {}", s.token);
+    let given = req
         .headers()
         .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        != Some(&format!("Bearer {}", s.token))
-    {
+        .map(|h| h.as_bytes())
+        .unwrap_or_default();
+    if !same_secret(given, expected.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Authentication required"})),
@@ -134,8 +144,17 @@ pub fn router(s: Server) -> Router {
         )
         .with_state(s)
 }
+/// State assembly reads SQLite and probes CLI launchers; keep it off async workers.
+async fn blocking_state(s: &Server) -> ApiResult {
+    let engine = s.engine.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || engine.state())
+            .await
+            .map_err(anyhow::Error::from)??,
+    ))
+}
 async fn snapshot(State(s): State<Server>) -> ApiResult {
-    Ok(Json(s.engine.state()?))
+    blocking_state(&s).await
 }
 async fn job_changes(
     State(s): State<Server>,
@@ -221,8 +240,11 @@ async fn job_assessment(
     Ok(Json(json!({"ok":true})))
 }
 async fn settings(State(s): State<Server>, Json(config): Json<Settings>) -> ApiResult {
-    s.engine.save_settings(config)?;
-    Ok(Json(s.engine.state()?))
+    let engine = s.engine.clone();
+    tokio::task::spawn_blocking(move || engine.save_settings(config))
+        .await
+        .map_err(anyhow::Error::from)??;
+    blocking_state(&s).await
 }
 fn account_reply(value: impl serde::Serialize) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
@@ -365,13 +387,19 @@ struct Start {
     fresh_context: bool,
 }
 async fn start(State(s): State<Server>, Json(input): Json<Start>) -> ApiResult {
-    Ok(Json(json!(s.engine.start(
-        input.request,
-        input.request_id,
-        &input.attachments,
-        input.evidence_mode,
-        input.fresh_context,
-    )?)))
+    let engine = s.engine.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        engine.start(
+            input.request,
+            input.request_id,
+            &input.attachments,
+            input.evidence_mode,
+            input.fresh_context,
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!(job)))
 }
 async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> ApiResult {
     s.engine.cancel(&id)?;
@@ -505,17 +533,35 @@ pub async fn connect() -> Result<Runtime> {
             runtime.revision <= RUNTIME_REVISION,
             "A newer Agent Council engine is running. Open the newer app to reconnect."
         );
-        let snapshot: Value = reqwest::Client::new()
-            .get(format!("{}/v1/state", runtime.url))
+        // Reserve the old engine first: maintenance mode atomically checks that no
+        // job is running and refuses new starts, so none can begin between the
+        // check and the forced stop below.
+        let client = reqwest::Client::new();
+        let reserve = client
+            .post(format!("{}/v1/maintenance", runtime.url))
             .bearer_auth(&runtime.token)
+            .json(&serde_json::json!({"enabled": true}))
             .send()
-            .await?
-            .json()
             .await?;
-        anyhow::ensure!(
-            snapshot["running_jobs"].as_u64() == Some(0),
-            "Finish or cancel the older app's running tasks before restarting."
-        );
+        if reserve.status() == reqwest::StatusCode::NOT_FOUND {
+            // Engines older than the maintenance route only offer the snapshot check.
+            let snapshot: Value = client
+                .get(format!("{}/v1/state", runtime.url))
+                .bearer_auth(&runtime.token)
+                .send()
+                .await?
+                .json()
+                .await?;
+            anyhow::ensure!(
+                snapshot["running_jobs"].as_u64() == Some(0),
+                "Finish or cancel the older app's running tasks before restarting."
+            );
+        } else {
+            anyhow::ensure!(
+                reserve.status().is_success(),
+                "Finish or cancel the older app's running tasks before restarting."
+            );
+        }
         #[cfg(windows)]
         {
             let mut stop = tokio::process::Command::new("taskkill.exe");
@@ -551,4 +597,16 @@ pub async fn connect() -> Result<Runtime> {
     anyhow::bail!(
         "The Rust runtime did not start. See the runtime log in the AgentCouncil data folder."
     )
+}
+#[cfg(test)]
+mod secret_tests {
+    use super::same_secret;
+    #[test]
+    fn secrets_must_match_exactly() {
+        assert!(same_secret(b"Bearer abc", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer abd", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer ab", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer abcd", b"Bearer abc"));
+        assert!(!same_secret(b"", b"Bearer abc"));
+    }
 }

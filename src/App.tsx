@@ -286,6 +286,9 @@ export default function App() {
     refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     currentFolder = useRef(""),
     currentJob = useRef(""),
+    // Snapshot requests can resolve out of order; only the newest-started one applies.
+    snapshotSeq = useRef(0),
+    appliedSeq = useRef(0),
     draftValue = useRef(""),
     pendingRequest = useRef<{ text: string; id: string } | null>(null),
     attachmentFingerprints = useRef(new Map<string, string>()),
@@ -296,7 +299,11 @@ export default function App() {
     [state?.settings.language],
   );
   const refresh = useCallback(async () => {
+    const seq = ++snapshotSeq.current;
     const next = await api<Snapshot>("/state");
+    // A slower, older response must not restore a previous project or job.
+    if (seq < appliedSeq.current) return next;
+    appliedSeq.current = seq;
     setState(next);
     currentFolder.current = next.settings.folder;
     currentJob.current = next.job?.id || "";
@@ -546,7 +553,9 @@ export default function App() {
         { folder: currentFolder.current, text: draftValue.current, attachments: draftAttachments(draftValue.current, attachmentFingerprints.current) },
         "PUT",
       );
+    const seq = ++snapshotSeq.current;
     const next = await api<Snapshot>("/settings", settings, "PUT");
+    appliedSeq.current = Math.max(appliedSeq.current, seq);
     setState(next);
     setActivity(next.activity || []);
     currentFolder.current = next.settings.folder;
@@ -1077,6 +1086,7 @@ export default function App() {
                     ) : (
                       <Conversation
                         messages={state.messages}
+                        omitted={state.messages_omitted || 0}
                         labels={state.agent_labels}
                         t={t}
                       />
@@ -1512,10 +1522,12 @@ export default function App() {
 
 function Conversation({
   messages,
+  omitted,
   labels,
   t,
 }: {
   messages: Message[];
+  omitted: number;
   labels?: AgentLabels;
   t: Translate;
 }) {
@@ -1539,6 +1551,14 @@ function Conversation({
       }}
     >
       <div className="conversation-inner">
+        {omitted > 0 && (
+          <p className="conversation-omitted">
+            {t(
+              `${omitted} earlier messages are kept but not shown.`,
+              `이전 메시지 ${omitted}개는 저장되어 있지만 표시하지 않습니다.`,
+            )}
+          </p>
+        )}
         {messages.map((m, i) =>
           m.role === "You" ? (
             <div className="user-message" key={i}>

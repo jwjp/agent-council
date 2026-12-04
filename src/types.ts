@@ -123,6 +123,8 @@ export interface Snapshot {
   project_available?: boolean;
   settings: Settings;
   messages: Message[];
+  /** Older stored messages left out of this bounded snapshot. */
+  messages_omitted?: number;
   agents: { id: Agent; installed: boolean }[];
   agent_labels?: AgentLabels;
   job: Job | null;

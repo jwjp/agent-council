@@ -136,9 +136,62 @@ export function decodeFrame(frame: string): {
   if (!data) return { id };
   try {
     const event = JSON.parse(data) as Activity;
-    if (event && typeof event.id === "number") return { id: event.id, event };
+    if (event && Number.isSafeInteger(event.id)) return { id: event.id, event };
   } catch {}
   return { id };
+}
+/** The `id:` of a frame, read from its first lines only (the runtime writes it first). */
+function headerId(frame: string): number | undefined {
+  for (const line of frame.slice(0, 256).split("\n")) {
+    if (line.startsWith("data:")) break;
+    if (line.startsWith("id:")) {
+      const id = Number(line.slice(3).trim());
+      if (Number.isSafeInteger(id)) return id;
+    }
+  }
+  return undefined;
+}
+/**
+ * Splits an SSE byte stream into frames with bounded memory. A frame larger than
+ * `MAX_EVENT_FRAME` is discarded, whether it arrives whole or across many chunks, and
+ * its id is reported so the reader moves past it instead of replaying it forever.
+ */
+export class EventFrameReader {
+  private buffer = "";
+  private skipping = false;
+  push(text: string): { frames: string[]; skipped: number[] } {
+    const frames: string[] = [];
+    const skipped: number[] = [];
+    this.buffer += text;
+    for (;;) {
+      if (this.skipping) {
+        const normalized = this.buffer.replace(/\r\n/g, "\n");
+        const end = normalized.indexOf("\n\n");
+        if (end < 0) {
+          // Keep only enough to recognise a boundary split across chunks.
+          this.buffer = normalized.slice(-2);
+          break;
+        }
+        this.buffer = normalized.slice(end + 2);
+        this.skipping = false;
+      }
+      const parsed = parseFrames(this.buffer);
+      this.buffer = parsed.rest;
+      for (const frame of parsed.frames) {
+        if (frame.length <= MAX_EVENT_FRAME) frames.push(frame);
+        else {
+          const id = headerId(frame);
+          if (id !== undefined) skipped.push(id);
+        }
+      }
+      if (this.buffer.length <= MAX_EVENT_FRAME) break;
+      const id = headerId(this.buffer);
+      if (id !== undefined) skipped.push(id);
+      this.buffer = this.buffer.slice(-2);
+      this.skipping = true;
+    }
+    return { frames, skipped };
+  }
 }
 export async function subscribe(
   after: number,
@@ -159,23 +212,23 @@ export async function subscribe(
       onStatus(true);
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
+      const frames = new EventFrameReader();
       try {
         while (!signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const parsed = parseFrames(buffer);
-          buffer = parsed.rest;
+          const parsed = frames.push(decoder.decode(value, { stream: true }));
           for (const frame of parsed.frames) {
             const { id, event } = decodeFrame(frame);
             if (id === undefined || id <= cursor) continue;
             cursor = id;
             if (event) onEvent(event);
           }
-          // Reconnecting resumes after the last complete event, so memory stays bounded.
-          if (buffer.length > MAX_EVENT_FRAME)
-            throw Error("Event frame exceeds the size limit.");
+          for (const id of parsed.skipped) {
+            if (id <= cursor) continue;
+            console.warn(`Skipped runtime event ${id}: larger than ${MAX_EVENT_FRAME} bytes.`);
+            cursor = id;
+          }
         }
       } finally {
         await reader.cancel().catch(() => {});

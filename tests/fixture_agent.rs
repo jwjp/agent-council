@@ -47,7 +47,7 @@ fn main(){
   return;
  }
  if grok_alias {fs::write("wrong-provider.txt","Grok ran in place of Cursor").unwrap();std::process::exit(4);}
- let mut prompt=String::new();if ["codex","claude","gemini"].contains(&name.as_str()){use std::io::Read;std::io::stdin().read_to_string(&mut prompt).unwrap();}else{prompt=args.last().cloned().unwrap_or_default();}
+ let mut prompt=String::new();if ["codex","claude","gemini"].contains(&name.as_str()){use std::io::Read;std::io::stdin().read_to_string(&mut prompt).unwrap();}else if let Some(i)=args.iter().position(|a|a=="--prompt-file"){prompt=fs::read_to_string(&args[i+1]).unwrap();}else{prompt=args.last().cloned().unwrap_or_default();}
  if prompt.contains("<delegation_planner>") {
   if prompt.contains("<request>CONTEXT_OPTIONS</request>") {
    respond(&name,r#"{"action":"question","summary":"Choose: ① SQLite persistence ② API extensions ③ deployment stability.","tasks":[]}"#);return;

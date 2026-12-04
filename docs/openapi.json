@@ -65,7 +65,7 @@
     "/state": {
       "get": {
         "operationId": "snapshot",
-        "description": "Settings, current project messages, latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; full durable history remains available through SSE replay.",
+        "description": "Settings, the newest current-project messages (at most 300 and about 3 MB; messages_omitted counts older stored ones), latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; SSE replays retained events; finished jobs beyond the newest 20 per project keep only usage, verdict, workflow, phase, delegation, error and done events.",
         "responses": {
           "200": {
             "description": "Success"

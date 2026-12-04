@@ -16,6 +16,21 @@ use tokio_util::sync::CancellationToken;
 
 /// Longest CLI output line accepted, checked while the line is still being read.
 pub(crate) const MAX_CLI_LINE: usize = 4_000_000;
+/// Largest final answer kept from one CLI call. Longer output is cut at a
+/// character boundary and marked, so memory and the stored message stay bounded.
+pub(crate) const MAX_ANSWER: usize = 1_000_000;
+const MAX_PREVIEW: usize = 512_000;
+
+fn floor_char_boundary(text: &str, max: usize) -> usize {
+    if text.len() <= max {
+        return text.len();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
 
 /// Line reader that rejects an over-long line before buffering all of it.
 /// Partial input lives in `self`, so `next_line` is cancel-safe inside `select!`.
@@ -241,6 +256,74 @@ fn probe_cursor_identity(program: &Path) -> bool {
     let text = output.join().unwrap_or_default().to_ascii_lowercase();
     success && text.contains("cursor agent") && text.contains("cursor_api_key")
 }
+/// Grok prompts above this size go through `--prompt-file` instead of argv.
+const GROK_FILE_PROMPT: usize = 8_000;
+
+/// Largest prompt that can safely travel as one command-line argument:
+/// Windows limits the whole command line to 32,767 UTF-16 units, Linux limits a
+/// single argument to 128 KiB. Room is left for the executable and other flags.
+fn argv_prompt_fits(prompt: &str) -> bool {
+    if cfg!(windows) {
+        prompt.encode_utf16().count() <= 28_000
+    } else {
+        prompt.len() <= 120_000
+    }
+}
+
+/// A prompt written to a private temporary file for CLIs that read one.
+/// Removed when dropped, including on cancellation and errors.
+struct PromptFile(PathBuf);
+impl PromptFile {
+    fn write(prompt: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join("AgentCouncil-prompts");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        use std::io::Write;
+        let file_guard = Self(path);
+        file.write_all(prompt.as_bytes())?;
+        Ok(file_guard)
+    }
+}
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Final argument list plus any prompt file that must outlive the process.
+fn launch_args(
+    name: &str,
+    prompt: &str,
+    implement: bool,
+    full: bool,
+) -> Result<(Vec<String>, Option<PromptFile>)> {
+    let mut list = args(name, prompt, implement, full);
+    if name == "grok" && prompt.len() > GROK_FILE_PROMPT {
+        let file = PromptFile::write(prompt)?;
+        anyhow::ensure!(
+            list.len() >= 2 && list[list.len() - 2] == "--single",
+            "Unexpected Grok arguments."
+        );
+        list.truncate(list.len() - 2);
+        list.push("--prompt-file".into());
+        list.push(file.0.to_string_lossy().into_owned());
+        return Ok((list, Some(file)));
+    }
+    if ["agy", "agent"].contains(&name) {
+        anyhow::ensure!(
+            argv_prompt_fits(prompt),
+            "The request and its context ({} characters) are too long to pass to {} on the command line. Shorten the request or selected files, or use a different agent for this role.",
+            prompt.chars().count(),
+            if name == "agy" { "Antigravity" } else { "Cursor Agent" }
+        );
+    }
+    Ok((list, None))
+}
+
 pub fn args(name: &str, prompt: &str, implement: bool, full: bool) -> Vec<String> {
     let mut args: Vec<&str> = match name {
         "codex" => {
@@ -378,13 +461,42 @@ pub struct Parsed {
     pub failed: bool,
     pub error: String,
     pub limits: Option<Value>,
+    pub truncated: bool,
 }
 impl Parsed {
+    fn append_answer(&mut self, part: &str) {
+        let room = MAX_ANSWER.saturating_sub(self.answer.len());
+        if part.len() > room {
+            self.truncated = true;
+        }
+        let end = floor_char_boundary(part, room);
+        self.answer.push_str(&part[..end]);
+        // Copy only a bounded prefix: cloning the whole answer per line is quadratic.
+        let end = floor_char_boundary(&self.answer, MAX_PREVIEW);
+        if self.preview.len() != end {
+            self.preview = self.answer[..end].to_owned();
+        }
+    }
+    fn cap_answer(&mut self) {
+        if self.answer.len() > MAX_ANSWER {
+            let end = floor_char_boundary(&self.answer, MAX_ANSWER);
+            self.answer.truncate(end);
+            self.truncated = true;
+        }
+    }
+    /// Appends a visible marker when the answer was cut. Call once, at the end.
+    pub fn finish_answer(&mut self) {
+        self.cap_answer();
+        if self.truncated {
+            self.answer.push_str(&format!(
+                "\n\n[Output truncated: this answer exceeded {MAX_ANSWER} bytes.]"
+            ));
+        }
+    }
     pub fn line(&mut self, name: &str, line: &str) -> Option<String> {
         if name == "agent" {
-            self.answer.push_str(line);
-            self.answer.push('\n');
-            self.preview = self.answer.clone();
+            self.append_answer(line);
+            self.append_answer("\n");
             return None;
         }
         let Ok(e) = serde_json::from_str::<Value>(line) else {
@@ -506,8 +618,7 @@ impl Parsed {
                         .as_str()
                         .or(e["data"]["text"].as_str())
                         .unwrap_or("");
-                    self.answer.push_str(part);
-                    self.preview = self.answer.clone();
+                    self.append_answer(part);
                 }
                 if kind == "end" {
                     usage = e["usage"].clone();
@@ -517,9 +628,9 @@ impl Parsed {
                 if kind == "message" && e["role"] == "assistant" {
                     if !e["delta"].as_bool().unwrap_or(false) {
                         self.answer.clear();
+                        self.truncated = false;
                     }
-                    self.answer.push_str(e["content"].as_str().unwrap_or(""));
-                    self.preview = self.answer.clone();
+                    self.append_answer(e["content"].as_str().unwrap_or(""));
                 }
                 if kind == "result" {
                     self.failed = e["status"] != "success";
@@ -548,9 +659,10 @@ impl Parsed {
         // Prevent malformed or exceptionally verbose provider output from exhausting memory.
         // Keep the beginning: tail slicing breaks sentences and Markdown links.
         // The final answer is retained separately from this bounded preview.
-        if self.preview.len() > 512000 {
+        if self.preview.len() > MAX_PREVIEW {
             self.preview = self.preview.chars().take(128000).collect();
         }
+        self.cap_answer();
         tool
     }
 }
@@ -584,7 +696,8 @@ where
         );
         configure_profile(&mut command, name, config_dir);
     }
-    command.args(args(name, prompt, implement, full));
+    let (arguments, _prompt_file) = launch_args(name, prompt, implement, full)?;
+    command.args(arguments);
     hidden(&mut command);
     #[cfg(unix)]
     command.process_group(0);
@@ -657,6 +770,7 @@ where
         "CLI returned no answer. {}",
         parsed.error
     );
+    parsed.finish_answer();
     if !parsed.answer.is_empty() {
         emit_note(&parsed.answer, &mut emit);
     }
@@ -700,6 +814,40 @@ fn emit_note<F: FnMut(&str, &str, Value)>(text: &str, emit: &mut F) {
         &note,
         json!({"truncated":text.chars().count()>64000}),
     );
+}
+
+/// Owns a spawned child's whole process tree: dropping it kills descendants
+/// too, not only the direct child (Windows job object / Unix process group).
+pub(crate) struct TreeGuard {
+    #[cfg(windows)]
+    _job: JobGuard,
+    #[cfg(unix)]
+    _group: ProcessGroup,
+}
+
+pub(crate) fn spawn_tree(command: &mut Command) -> Result<(tokio::process::Child, TreeGuard)> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    #[cfg(windows)]
+    let guard = {
+        let attached = child
+            .raw_handle()
+            .context("Process handle missing")
+            .and_then(JobGuard::assign);
+        match attached {
+            Ok(job) => TreeGuard { _job: job },
+            Err(error) => {
+                let _ = child.start_kill();
+                return Err(error);
+            }
+        }
+    };
+    #[cfg(unix)]
+    let guard = TreeGuard {
+        _group: ProcessGroup(child.id().context("Process ID missing")? as i32),
+    };
+    Ok((child, guard))
 }
 
 #[cfg(unix)]
@@ -877,6 +1025,26 @@ mod tests {
         assert!(args("codex", "", false, false).contains(&"read-only".into()));
     }
     #[test]
+    fn oversized_argv_prompts_use_a_file_or_fail_clearly() {
+        let (small, file) = launch_args("grok", "hello", false, false).unwrap();
+        assert!(file.is_none() && small.last().unwrap() == "hello");
+        let large = "x".repeat(GROK_FILE_PROMPT + 1);
+        let (list, file) = launch_args("grok", &large, false, false).unwrap();
+        let file = file.unwrap();
+        assert_eq!(list[list.len() - 2], "--prompt-file");
+        assert!(!list.iter().any(|a| a == "--single" || a == &large));
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), large);
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists());
+        let huge = "y".repeat(200_000);
+        for name in ["agy", "agent"] {
+            let error = launch_args(name, &huge, false, false).err().unwrap();
+            assert!(error.to_string().contains("too long"));
+        }
+        assert!(launch_args("codex", &huge, false, false).is_ok());
+    }
+    #[test]
     fn claude_cache_is_counted_once() {
         let mut p = Parsed::default();
         p.line("claude",r#"{"type":"result","result":"ok","usage":{"input_tokens":10,"cache_read_input_tokens":30,"output_tokens":5}}"#);
@@ -898,5 +1066,31 @@ mod tests {
             r#"{"type":"item.completed","item":{"type":"agent_message","text":"final"}}"#,
         );
         assert_eq!(p.answer, "final");
+    }
+    #[test]
+    fn streamed_answers_are_bounded_and_marked() {
+        let mut p = Parsed::default();
+        let line = "가".repeat(100_000); // 300 KB per line, multi-byte characters
+        for _ in 0..5 {
+            p.line("agent", &line);
+        }
+        assert!(p.truncated && p.answer.len() <= MAX_ANSWER);
+        assert!(p.preview.len() <= MAX_PREVIEW);
+        p.finish_answer();
+        assert!(p
+            .answer
+            .ends_with(&format!("exceeded {MAX_ANSWER} bytes.]")));
+        let mut g = Parsed::default();
+        for _ in 0..5 {
+            g.line(
+                "grok",
+                &serde_json::json!({"type":"text","data":line}).to_string(),
+            );
+        }
+        assert!(g.truncated && g.answer.len() <= MAX_ANSWER);
+        let mut small = Parsed::default();
+        small.line("agent", "short");
+        small.finish_answer();
+        assert_eq!(small.answer, "short\n");
     }
 }
