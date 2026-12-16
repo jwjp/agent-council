@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseFrames } from "./api";
+import { frameId, parseActivity, parseFrames } from "./api";
 import { windows, countdown, summaryWindow, percent } from "./quotas";
 import { linkKind } from "./links";
 describe("runtime event replay", () => {
@@ -9,6 +9,13 @@ describe("runtime event replay", () => {
     );
     expect(p.frames).toHaveLength(2);
     expect(p.rest).toBe("id: 13\ndata: {");
+  });
+  it("identifies a malformed frame so the stream can move past it", () => {
+    expect(parseActivity('id: 12\ndata: {"id":12}')).toEqual({ id: 12 });
+    expect(parseActivity("id: 13\ndata: {broken")).toBeUndefined();
+    expect(parseActivity(": ping")).toBeUndefined();
+    expect(frameId("id: 13\ndata: {broken")).toBe(13);
+    expect(frameId(": ping")).toBe(0);
   });
 });
 describe("quota semantics", () => {

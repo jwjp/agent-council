@@ -1,0 +1,127 @@
+name: Check native companion
+on:
+  push:
+    branches: ["feat/native-companion"]
+  pull_request:
+    paths: ["mobile/**", "src/companion*", "src-tauri/crates/council-client/**", "vite.mobile.config.ts", ".github/workflows/mobile.yml"]
+  workflow_dispatch:
+    inputs:
+      android_only:
+        description: Run the Android build and emulator checks
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: native-companion-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  frontend:
+    if: ${{ !inputs.android_only }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - run: node tests/ios-screen-check.mjs
+      - run: npm run build:mobile
+      - run: node tests/native-companion-ui.mjs
+      - run: node tests/native-companion-ui.mjs --dev
+  ios-simulator:
+    if: ${{ !inputs.android_only }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-ios-sim,x86_64-apple-ios
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "mobile/src-tauri"
+          cache-on-failure: true
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:mobile
+      - run: cargo fmt --all --manifest-path mobile/src-tauri/Cargo.toml -- --check
+      - run: node scripts/check-mobile-boundary.mjs
+      - name: Initialize iOS project
+        working-directory: mobile
+        run: |
+          command -v xcodegen || brew install xcodegen
+          npm run tauri -- ios init --ci
+      - name: Exercise iOS Keychain using an isolated simulator test host
+        run: node scripts/ios-vault-tests.mjs
+      - name: Build without distribution credentials
+        working-directory: mobile
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then TARGET=aarch64-sim; else TARGET=x86_64; fi
+          npm run tauri -- ios build --debug --target "$TARGET" --ci
+      - name: Launch packaged UI in iPhone simulator
+        run: node scripts/ios-smoke.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ios-simulator-evidence
+          include-hidden-files: true
+          path: |
+            .runtime-test/ios-*
+            mobile/src-tauri/gen/apple/build/**/Council Companion.app
+          if-no-files-found: warn
+  android-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22, cache: npm }
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with: { distribution: temurin, java-version: '21' }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+          cache-on-failure: true
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' "ndk;$NDK_VERSION"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run build:mobile
+      - run: node scripts/check-mobile-boundary.mjs
+      - name: Build Companion debug APK
+        working-directory: mobile
+        run: |
+          npm run tauri -- android init --ci
+          npm run tauri -- android build --debug --apk --target x86_64 --ci
+      - name: Enable emulator acceleration
+        run: sudo chown "$(id -u):$(id -g)" /dev/kvm
+      - name: Verify Android Keystore and rendered pairing screen
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            mobile/src-tauri/gen/android/gradlew -p mobile/src-tauri/gen/android :tauri-plugin-secure-link:connectedDebugAndroidTest
+            node scripts/android-smoke.mjs "$(find mobile/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-debug.apk')"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: android-emulator-evidence
+          include-hidden-files: true
+          path: |
+            .runtime-test/android/
+            mobile/src-tauri/gen/android/app/build/outputs/apk/**/*-debug.apk
+            mobile/src-tauri/plugins/secure-link/android/build/outputs/androidTest-results/
+          if-no-files-found: warn

@@ -65,7 +65,7 @@
     "/state": {
       "get": {
         "operationId": "snapshot",
-        "description": "Settings, current project messages, latest job, last 1000 job events, usage, durable cursor and running_jobs count.",
+        "description": "Settings, current project messages, latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; full durable history remains available through SSE replay.",
         "responses": {
           "200": {
             "description": "Success"
@@ -118,31 +118,101 @@
                     "description": "Existing project directory"
                   },
                   "coder": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "enum": [
-                      "claude",
-                      "codex",
-                      "grok",
-                      "agy",
-                      "agent",
-                      "gemini",
-                      null
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "claude",
+                          "codex",
+                          "grok",
+                          "agy",
+                          "agent",
+                          "gemini"
+                        ]
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ]
                   },
                   "reviewers": {
                     "type": "array",
                     "uniqueItems": true,
                     "items": {
-                      "enum": [
-                        "claude",
-                        "codex",
-                        "grok",
-                        "agy",
-                        "agent",
-                        "gemini"
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "claude",
+                            "codex",
+                            "grok",
+                            "agy",
+                            "agent",
+                            "gemini"
+                          ]
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                        }
+                      ]
+                    }
+                  },
+                  "execution_mode": {
+                    "enum": [
+                      "review",
+                      "delegate"
+                    ],
+                    "default": "review",
+                    "description": "Delegation requires a lead; up to two independent workers execute in bounded working copies with dependency/file/account serialization and baseline-checked plan-order application before optional independent review."
+                  },
+                  "workers": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "claude",
+                            "codex",
+                            "grok",
+                            "agy",
+                            "agent",
+                            "gemini"
+                          ]
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                        }
+                      ]
+                    },
+                    "description": "Implementation workers, distinct from lead and independent reviewers."
+                  },
+                  "agent_profiles": {
+                    "type": "array",
+                    "description": "Additional Claude Code and Codex sign-ins. Configuration paths are local to the desktop and omitted from phone snapshots.",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                        },
+                        "config_dir": {
+                          "type": "string"
+                        },
+                        "display_name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 40
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "config_dir"
                       ]
                     }
                   },
@@ -217,9 +287,374 @@
         }
       }
     },
+    "/{provider}/accounts": {
+      "parameters": [
+        {
+          "name": "provider",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "enum": [
+              "claude",
+              "codex"
+            ]
+          }
+        }
+      ],
+      "get": {
+        "operationId": "discoverAgentAccounts",
+        "responses": {
+          "200": {
+            "description": "Default, registered and discovered local accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "claude",
+                              "codex"
+                            ]
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                          }
+                        ]
+                      },
+                      "config_dir": {
+                        "type": "string"
+                      },
+                      "display_name": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "enum": [
+                          "connected",
+                          "sign_in_required",
+                          "cli_unavailable",
+                          "check_failed"
+                        ]
+                      },
+                      "login_command": {
+                        "type": "string"
+                      },
+                      "login_shell": {
+                        "enum": [
+                          "powershell",
+                          "macos_terminal",
+                          "posix_terminal"
+                        ]
+                      },
+                      "account_email": {
+                        "type": "string",
+                        "description": "Claude.ai sign-in email, when reported. Desktop account endpoints only."
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "config_dir",
+                      "status"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{provider}/accounts/check": {
+      "parameters": [
+        {
+          "name": "provider",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "enum": [
+              "claude",
+              "codex"
+            ]
+          }
+        }
+      ],
+      "post": {
+        "operationId": "checkAgentAccount",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "config_dir": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "config_dir"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Local agent account status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "claude",
+                            "codex"
+                          ]
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                        }
+                      ]
+                    },
+                    "config_dir": {
+                      "type": "string"
+                    },
+                    "display_name": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "connected",
+                        "sign_in_required",
+                        "cli_unavailable",
+                        "check_failed"
+                      ]
+                    },
+                    "login_command": {
+                      "type": "string"
+                    },
+                    "login_shell": {
+                      "enum": [
+                        "powershell",
+                        "macos_terminal",
+                        "posix_terminal"
+                      ]
+                    },
+                    "account_email": {
+                      "type": "string",
+                      "description": "Claude.ai sign-in email, when reported. Desktop account endpoints only."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "config_dir",
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{provider}/accounts/prepare": {
+      "parameters": [
+        {
+          "name": "provider",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "enum": [
+              "claude",
+              "codex"
+            ]
+          }
+        }
+      ],
+      "post": {
+        "operationId": "prepareAgentAccount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Reuse to recover the same account folder after a lost response."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Local agent account status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "anyOf": [
+                        {
+                          "enum": [
+                            "claude",
+                            "codex"
+                          ]
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                        }
+                      ]
+                    },
+                    "config_dir": {
+                      "type": "string"
+                    },
+                    "display_name": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "connected",
+                        "sign_in_required",
+                        "cli_unavailable",
+                        "check_failed"
+                      ]
+                    },
+                    "login_command": {
+                      "type": "string"
+                    },
+                    "login_shell": {
+                      "enum": [
+                        "powershell",
+                        "macos_terminal",
+                        "posix_terminal"
+                      ]
+                    },
+                    "account_email": {
+                      "type": "string",
+                      "description": "Claude.ai sign-in email, when reported. Desktop account endpoints only."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "config_dir",
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/draft": {
       "put": {
         "operationId": "saveDraft",
+        "description": "Save the draft in the application database for an absolute project path, including a deleted project directory. No file is written in the project. Existing paths retain canonical identity; missing paths retain their normalized absolute identity.",
         "requestBody": {
           "required": true,
           "content": {
@@ -233,6 +668,21 @@
                   "text": {
                     "type": "string",
                     "maxLength": 64000
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "fingerprint": {
+                          "type": "string"
+                        }
+                      }
+                    }
                   }
                 },
                 "required": [
@@ -370,6 +820,156 @@
         }
       }
     },
+    "/files/list": {
+      "get": {
+        "operationId": "listProjectFiles",
+        "description": "Browse a project-relative directory or search recursively. Hidden, generated, private and symbolic-link paths are omitted. The listing is bounded; truncated indicates incomplete results.",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "directory": {
+                            "type": "boolean"
+                          },
+                          "fingerprint": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/files/fingerprint": {
+      "post": {
+        "operationId": "fingerprintSelectedFile",
+        "description": "Return a scoped SHA-256 content fingerprint for files up to 16 MiB, or a metadata fingerprint for larger files. Used to detect changes before job acceptance.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/jobs": {
       "post": {
         "operationId": "startJob",
@@ -390,6 +990,35 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "fingerprint": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "evidence_mode": {
+                    "enum": [
+                      "compact",
+                      "repeat"
+                    ],
+                    "description": "Desktop A/B evidence transfer mode. Defaults to compact; repeat resends the bounded change excerpt to discussion participants."
+                  },
+                  "fresh_context": {
+                    "type": "boolean",
+                    "description": "Opt-in A/B run without earlier project conversation in model prompts. Defaults to false."
                   }
                 },
                 "required": [
@@ -436,6 +1065,314 @@
           },
           "409": {
             "description": "A different job is already running for this project"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/changes": {
+      "get": {
+        "operationId": "jobChanges",
+        "description": "Read the bounded Git working-tree or supported project text-file comparison saved when a job ends. Returns null for jobs without a saved comparison.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved comparison or null",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "source": {
+                          "enum": [
+                            "git",
+                            "folder"
+                          ]
+                        },
+                        "skipped": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "files": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "path": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "enum": [
+                                  "added",
+                                  "modified",
+                                  "deleted"
+                                ]
+                              },
+                              "patch": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "truncated": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "path",
+                              "kind",
+                              "patch",
+                              "truncated"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "available",
+                        "skipped",
+                        "files"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/efficiency": {
+      "get": {
+        "operationId": "recentJobEfficiency",
+        "description": "Latest 20 jobs in the selected project, with evidence mode, fresh-context flag, setup and bounded baseline hashes, reported stage usage, review-process counts, change count and optional manual assessment. Request text is abbreviated.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/assessment": {
+      "put": {
+        "operationId": "assessJob",
+        "description": "Record a manual outcome for a job in the selected project. This is a human check, not an automatic quality score.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "result": {
+                    "enum": [
+                      "unreviewed",
+                      "pass",
+                      "issues"
+                    ]
+                  },
+                  "note": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/efficiency": {
+      "get": {
+        "operationId": "jobEfficiency",
+        "description": "Historical job and reported per-agent/stage input, output, cache and prompt-size metrics with review-process counts. Missing CLI usage remains unknown.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job, usage rows and review-process counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "job": {
+                      "type": "object"
+                    },
+                    "usage": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "review_process": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -507,7 +1444,7 @@
         ],
         "responses": {
           "200": {
-            "description": "SSE replay followed by live persisted events. Each JSON data object has id,job,folder,agent,kind,text,stage,time,data. Reconnect with after=last processed id. Heartbeats contain no data.",
+            "description": "SSE replay followed by live persisted events. Each JSON data object has id,job,folder,agent,kind,text,stage,time,data. A workflow event starts a real stage with data.participants; phase Done/Failed events count per-stage completion. A question stage awaits the next user turn. Reconnect with after=last processed id. Heartbeats contain no data.",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -578,7 +1515,7 @@
     "/update": {
       "get": {
         "operationId": "checkUpdate",
-        "description": "Checks GitHub latest release without installing. Returns available, version, url and asset.",
+        "description": "Checks GitHub latest release for portable installs. Windows packages return channel=windows-package, the current version and a Microsoft Store URI without a GitHub request. Returns available, version, url and asset.",
         "responses": {
           "200": {
             "description": "Success"
@@ -674,6 +1611,331 @@
           }
         }
       }
+    },
+    "/companion": {
+      "get": {
+        "operationId": "companionStatus",
+        "description": "Local administrator only: sanitized device/pairing metadata and gateway readiness.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "configureCompanion",
+        "description": "Opt in to a separate loopback gateway. Origin changes revoke devices. Does not configure Tailscale.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "origin": {
+                    "type": "string"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 65535
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "origin",
+                  "port"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/companion/invitations": {
+      "post": {
+        "operationId": "createCompanionInvitation",
+        "description": "Capture current project/team. Returns a five-minute, single-use pairing URL fragment; no reusable device credential.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allow_work": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "allow_work"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Gateway disabled or not ready"
+          }
+        }
+      }
+    },
+    "/companion/invitations/{id}/approve": {
+      "post": {
+        "operationId": "approveCompanionClaim",
+        "description": "Approve a claimed phone invitation. The phone must complete pairing to receive its cookie.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/companion/invitations/{id}": {
+      "delete": {
+        "operationId": "rejectCompanionClaim",
+        "description": "Reject/cancel a pending invitation.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/companion/devices/{id}": {
+      "delete": {
+        "operationId": "revokeCompanionDevice",
+        "description": "Revoke device access and erase its draft; accepted work continues.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -693,31 +1955,101 @@
             "description": "Existing project directory"
           },
           "coder": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "enum": [
-              "claude",
-              "codex",
-              "grok",
-              "agy",
-              "agent",
-              "gemini",
-              null
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "grok",
+                  "agy",
+                  "agent",
+                  "gemini"
+                ]
+              },
+              {
+                "type": "string",
+                "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "reviewers": {
             "type": "array",
             "uniqueItems": true,
             "items": {
-              "enum": [
-                "claude",
-                "codex",
-                "grok",
-                "agy",
-                "agent",
-                "gemini"
+              "anyOf": [
+                {
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "agy",
+                    "agent",
+                    "gemini"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                }
+              ]
+            }
+          },
+          "execution_mode": {
+            "enum": [
+              "review",
+              "delegate"
+            ],
+            "default": "review",
+            "description": "Delegation requires a lead; up to two independent workers execute in bounded working copies with dependency/file/account serialization and baseline-checked plan-order application before optional independent review."
+          },
+          "workers": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "agy",
+                    "agent",
+                    "gemini"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                }
+              ]
+            },
+            "description": "Implementation workers, distinct from lead and independent reviewers."
+          },
+          "agent_profiles": {
+            "type": "array",
+            "description": "Additional Claude Code and Codex sign-ins. Configuration paths are local to the desktop and omitted from phone snapshots.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^(claude|codex)-[a-z0-9][a-z0-9_-]{0,31}$"
+                },
+                "config_dir": {
+                  "type": "string"
+                },
+                "display_name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40
+                }
+              },
+              "required": [
+                "name",
+                "config_dir"
               ]
             }
           },

@@ -1,25 +1,51 @@
-name: Check Windows application
+name: Check desktop application
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   verify:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          # Node 24's bundled undici can crash on macOS with setTypeOfService EINVAL.
+          # Track upstream nodejs/undici#6075; keep the supported Node 22 LTS line here.
+          node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
       - run: npm ci
       - run: npm test
       - run: npm run build
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-      - run: cargo build --locked --manifest-path src-tauri/Cargo.toml
+      - run: node scripts/check-host-boundary.mjs
+      - run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+      - run: cargo test --workspace --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo build --workspace --locked --manifest-path src-tauri/Cargo.toml
       - run: node tests/runtime.mjs
+      - run: node tests/companion.mjs
+      - name: Test headless host (Windows)
+        if: runner.os == 'Windows'
+        run: node tests/runtime.mjs src-tauri/target/debug/CouncilHost.exe
+      - name: Test headless host (macOS)
+        if: runner.os == 'macOS'
+        run: node tests/runtime.mjs src-tauri/target/debug/CouncilHost
       - run: node tests/ui.mjs
+        if: runner.os == 'Windows'
+      - run: node tests/companion-ui.mjs
+        if: runner.os == 'Windows'
+      - run: npx playwright install webkit
+        if: runner.os == 'macOS'
+      - name: Test companion with WebKit on macOS
+        if: runner.os == 'macOS'
+        run: node tests/companion-ui.mjs
+        env:
+          COUNCIL_UI_BROWSER: webkit

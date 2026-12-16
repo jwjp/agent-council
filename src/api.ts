@@ -6,10 +6,15 @@ interface Runtime {
   version: string;
 }
 let runtime: Runtime;
-export async function connect() {
-  runtime = isTauri()
-    ? await invoke<Runtime>("bootstrap")
-    : await fetch("/__council/runtime").then(async (r) => {
+let connecting: Promise<Runtime> | undefined;
+
+export class RuntimeConnectionError extends Error {}
+
+export function connect() {
+  if (connecting) return connecting;
+  const bootstrap = isTauri()
+    ? invoke<Runtime>("bootstrap")
+    : fetch("/__council/runtime").then(async (r) => {
         const v = await r.json();
         if (!r.ok)
           throw Error(
@@ -17,24 +22,65 @@ export async function connect() {
           );
         return v;
       });
-  return runtime;
+  connecting = bootstrap
+    .then((next) => (runtime = next))
+    .finally(() => {
+      connecting = undefined;
+    });
+  return connecting;
 }
 export async function api<T>(
   path: string,
   body?: unknown,
   method = body === undefined ? "GET" : "POST",
+  { retryOnDisconnect = false } = {},
 ): Promise<T> {
-  if (!runtime) await connect();
-  const response = await fetch(runtime.url + "/v1" + path, {
-    method,
-    headers: {
-      Authorization: "Bearer " + runtime.token,
-      "Content-Type": "application/json",
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
+  const bootstrap = async () => {
+    try {
+      return await connect();
+    } catch (error) {
+      if (!retryOnDisconnect) throw error;
+      throw new RuntimeConnectionError(
+        "Could not connect to the local engine.",
+        { cause: error },
+      );
+    }
+  };
+  const active = runtime ?? (await bootstrap());
+  const send = async (target: Runtime) => {
+    try {
+      const response = await fetch(target.url + "/v1" + path, {
+        method,
+        headers: {
+          Authorization: "Bearer " + target.token,
+          "Content-Type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30000),
+      });
+      return { response, raw: await response.text() };
+    } catch (error) {
+      if (!retryOnDisconnect) throw error;
+      throw new RuntimeConnectionError(
+        "The local engine connection was interrupted.",
+        { cause: error },
+      );
+    }
+  };
+  const attempt = await send(active).catch((error) => {
+    if (!(error instanceof RuntimeConnectionError)) throw error;
+    return undefined;
   });
-  const raw = await response.text();
+  // Only callers with a replay-safe operation opt in to a second send.
+  const { response, raw } =
+    !attempt || (retryOnDisconnect && attempt.response.status === 401)
+      ? await send(runtime && runtime !== active ? runtime : await bootstrap())
+      : attempt;
+  if (retryOnDisconnect && response.status === 401) {
+    throw new RuntimeConnectionError(
+      "The local engine rejected the connection.",
+    );
+  }
   let data;
   try {
     data = JSON.parse(raw);
@@ -45,7 +91,7 @@ export async function api<T>(
     throw Error(data.error || `Request failed (${response.status})`);
   return data as T;
 }
-export function persistDraft(folder: string, text: string) {
+export function persistDraft(folder: string, text: string, attachments: { path: string; fingerprint: string }[] = []) {
   if (!runtime || !folder) return Promise.resolve();
   return fetch(runtime.url + "/v1/draft", {
     method: "PUT",
@@ -53,10 +99,13 @@ export function persistDraft(folder: string, text: string) {
       Authorization: "Bearer " + runtime.token,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ folder, text }),
+    body: JSON.stringify({ folder, text, attachments }),
     keepalive: true,
-  }).then((response) => {
-    if (!response.ok) throw Error("Could not save the draft.");
+  }).then(async (response) => {
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw Error(detail?.error || "Could not save the draft.");
+    }
   });
 }
 export function parseFrames(buffer: string): {
@@ -66,6 +115,24 @@ export function parseFrames(buffer: string): {
   const chunks = buffer.replace(/\r\n/g, "\n").split("\n\n");
   return { frames: chunks.slice(0, -1), rest: chunks.at(-1) || "" };
 }
+// The engine writes the id line first, so an unusable frame can still be skipped.
+export function frameId(frame: string): number {
+  return Number(/^id: ?(\d+)$/m.exec(frame)?.[1] ?? 0);
+}
+export function parseActivity(frame: string): Activity | undefined {
+  const data = frame
+    .split("\n")
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trimStart())
+    .join("\n");
+  if (!data) return;
+  try {
+    return JSON.parse(data) as Activity;
+  } catch {
+    return;
+  }
+}
+const MAX_FRAME = 8 * 1024 * 1024;
 export async function subscribe(
   after: number,
   signal: AbortSignal,
@@ -94,17 +161,16 @@ export async function subscribe(
           const parsed = parseFrames(buffer);
           buffer = parsed.rest;
           for (const frame of parsed.frames) {
-            const data = frame
-              .split("\n")
-              .filter((l) => l.startsWith("data:"))
-              .map((l) => l.slice(5).trimStart())
-              .join("\n");
-            if (!data) continue;
-            const event: Activity = JSON.parse(data);
-            if (event.id > cursor) {
+            const event = parseActivity(frame);
+            if (event && event.id > cursor) {
               cursor = event.id;
               onEvent(event);
-            }
+            } else cursor = Math.max(cursor, frameId(frame));
+          }
+          if (buffer.length > MAX_FRAME) {
+            // Reconnecting at the old cursor would request the same frame forever.
+            cursor = Math.max(cursor, frameId(buffer));
+            throw Error("Event frame exceeds the size limit.");
           }
         }
       } finally {
