@@ -123,6 +123,8 @@ export interface Snapshot {
   project_available?: boolean;
   settings: Settings;
   messages: Message[];
+  /** Messages before the ones in this snapshot. */
+  earlier_messages?: number;
   agents: { id: Agent; installed: boolean }[];
   agent_labels?: AgentLabels;
   job: Job | null;

@@ -563,6 +563,63 @@ pub(crate) fn guard_tree(child: &tokio::process::Child) -> Result<TreeGuard> {
     ));
 }
 
+/// Windows limits a whole command line to 32,767 UTF-16 units and Linux limits
+/// one argument to 128 KiB.
+fn exceeds_command_line(prompt: &str) -> bool {
+    if cfg!(windows) {
+        // Quotes and backslashes can double when they are escaped.
+        let escaped = prompt.matches(['"', '\\']).count();
+        prompt.encode_utf16().count() + escaped > 28_000
+    } else {
+        prompt.len() > 120_000
+    }
+}
+
+/// Holds one long prompt for a CLI that reads it from a file.
+struct PromptFile(PathBuf);
+impl PromptFile {
+    fn write(prompt: &str) -> Result<Self> {
+        let folder = crate::model::data_dir().join("prompts");
+        std::fs::create_dir_all(&folder)?;
+        let file = Self(folder.join(format!("{}.txt", uuid::Uuid::new_v4())));
+        std::fs::write(&file.0, prompt)?;
+        Ok(file)
+    }
+}
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Replaces the trailing `flag prompt` pair for a prompt the command line cannot
+/// carry. Returns the arguments and what to send on stdin.
+fn long_prompt_args(
+    name: &str,
+    prompt: &str,
+    file: Option<&Path>,
+    implement: bool,
+    full: bool,
+) -> Result<(Vec<String>, String)> {
+    let mut args = args(name, "", implement, full);
+    match (name, file) {
+        ("grok", Some(file)) => {
+            args.truncate(args.len() - 2);
+            args.extend(["--prompt-file".into(), file.to_string_lossy().into_owned()]);
+            Ok((args, String::new()))
+        }
+        ("agy", _) => {
+            let print = args.len() - 2;
+            args.splice(print..print, ["--input-format".into(), "stream-json".into()]);
+            let message = json!({"event":"user","message":{"role":"user","content":prompt}});
+            Ok((args, format!("{message}\n")))
+        }
+        _ => anyhow::bail!(
+            "This request and its context are too long for this CLI's command line. Shorten the request, start with fresh context, or choose another agent."
+        ),
+    }
+}
+
 pub async fn run<F>(
     name: &str,
     profile_dir: Option<&str>,
@@ -592,17 +649,24 @@ where
         );
         configure_profile(&mut command, name, config_dir);
     }
-    command.args(args(name, prompt, implement, full));
+    let on_stdin = ["codex", "claude", "gemini"].contains(&name);
+    let long = !on_stdin && exceeds_command_line(prompt);
+    let prompt_file = (long && name == "grok")
+        .then(|| PromptFile::write(prompt))
+        .transpose()?;
+    let (arguments, source) = if long {
+        let file = prompt_file.as_ref().map(|file| file.0.as_path());
+        long_prompt_args(name, prompt, file, implement, full)?
+    } else {
+        let source = if on_stdin { prompt } else { "" };
+        (args(name, prompt, implement, full), source.to_owned())
+    };
+    command.args(arguments);
     hidden(&mut command);
     own_group(&mut command);
     let mut child = command.spawn()?;
     let _guard = guard_tree(&child)?;
     let mut input = child.stdin.take().unwrap();
-    let source = if ["codex", "claude", "gemini"].contains(&name) {
-        prompt.to_owned()
-    } else {
-        String::new()
-    };
     let writer = tokio::spawn(async move {
         let result = input.write_all(source.as_bytes()).await;
         let _ = input.shutdown().await;
@@ -888,6 +952,33 @@ mod tests {
                 || a == "--yolo"));
         }
         assert!(args("codex", "", false, false).contains(&"read-only".into()));
+    }
+    #[test]
+    fn long_prompts_leave_the_command_line_and_keep_the_permission_flags() {
+        assert!(!exceeds_command_line(&"가".repeat(20_000)));
+        assert!(exceeds_command_line(&"x".repeat(130_000)));
+        #[cfg(windows)]
+        assert!(exceeds_command_line(&"\"".repeat(15_000)));
+
+        let long = "한글 \"quoted\"\n".repeat(5000);
+        let (grok, stdin) =
+            long_prompt_args("grok", &long, Some(Path::new("p.txt")), true, false).unwrap();
+        assert!(stdin.is_empty() && !grok.contains(&"--single".into()));
+        assert!(grok.contains(&"acceptEdits".into()));
+        assert_eq!(grok[grok.len() - 2..], ["--prompt-file", "p.txt"]);
+
+        let (agy, stdin) = long_prompt_args("agy", &long, None, false, true).unwrap();
+        assert!(agy.contains(&"--dangerously-skip-permissions".into()));
+        assert_eq!(
+            agy[agy.len() - 4..],
+            ["--input-format", "stream-json", "--print", ""]
+        );
+        assert_eq!(stdin.lines().count(), 1);
+        let sent: Value = serde_json::from_str(&stdin).unwrap();
+        assert_eq!(sent["message"]["content"], long);
+
+        let error = long_prompt_args("agent", &long, None, false, false).unwrap_err();
+        assert!(error.to_string().contains("too long"));
     }
     #[test]
     fn claude_cache_is_counted_once() {

@@ -10,6 +10,7 @@ import {
   chmodSync,
   statSync,
   rmdirSync,
+  readdirSync,
 } from "node:fs";
 import { join, resolve, delimiter } from "node:path";
 import { exeSuffix, runtimeRevision } from "../scripts/host-paths.mjs";
@@ -1046,6 +1047,44 @@ try {
   );
   assert.ok(state.cursor >= cursor);
   assert.ok(state.messages.some((m) => m.role === "council"));
+  const recent = await request("/state?history=2");
+  assert.deepEqual(recent.messages, state.messages.slice(-2));
+  assert.equal(
+    recent.earlier_messages,
+    state.earlier_messages + state.messages.length - 2,
+  );
+  // Prompts beyond the Windows command-line limit still reach argument-based CLIs.
+  const longRequest = `LONG_START ${"한글 \"긴 요청\" ".repeat(2500)} LONG_END`;
+  await request(
+    "/settings",
+    {
+      ...state.settings,
+      execution_mode: "review",
+      coder: null,
+      workers: [],
+      reviewers: ["grok", "agy"],
+    },
+    "PUT",
+  );
+  await request("/jobs", { request: longRequest, request_id: "long-request" });
+  let longState;
+  for (let i = 0; i < 200; i++) {
+    longState = await request("/state");
+    if (longState.job.status !== "running") break;
+    await pause(100);
+  }
+  assert.equal(longState.job.status, "done");
+  assert.deepEqual(
+    longState.messages.filter((m) => m.stage === "error"),
+    state.messages.filter((m) => m.stage === "error"),
+  );
+  assert.ok(
+    readFileSync(join(project, "long-grok.txt"), "utf8").includes(longRequest),
+  );
+  const agyInput = readFileSync(join(project, "long-agy.txt"), "utf8");
+  assert.ok(JSON.parse(agyInput).message.content.includes(longRequest));
+  assert.deepEqual(readdirSync(join(data, "prompts")), []);
+  await request("/settings", state.settings, "PUT");
   // A host stop must also close the CLI descendants, not just explicit job cancellation.
   rmSync(join(project, "fixture-pids.txt"), { force: true });
   await request("/jobs", {

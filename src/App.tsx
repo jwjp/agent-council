@@ -248,6 +248,7 @@ function latestPhase(events: Activity[], agent: string) {
   return events.filter((e) => e.agent === agent && e.kind === "phase").at(-1);
 }
 
+const HISTORY_STEP = 200;
 export default function App() {
   const [state, setState] = useState<Snapshot | null>(null),
     [draft, setDraft] = useState(""),
@@ -281,6 +282,9 @@ export default function App() {
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     currentFolder = useRef(""),
+    history = useRef(HISTORY_STEP),
+    stateIssued = useRef(0),
+    stateApplied = useRef(0),
     currentJob = useRef(""),
     draftValue = useRef(""),
     pendingRequest = useRef<{ text: string; id: string; evidenceMode: "compact" | "repeat"; freshContext: boolean } | null>(null),
@@ -292,7 +296,11 @@ export default function App() {
     [state?.settings.language],
   );
   const refresh = useCallback(async () => {
-    const next = await api<Snapshot>("/state");
+    const sequence = ++stateIssued.current;
+    const next = await api<Snapshot>(`/state?history=${history.current}`);
+    // A slower, older response must not bring back the previous project.
+    if (sequence < stateApplied.current) return next;
+    stateApplied.current = sequence;
     setState(next);
     currentFolder.current = next.settings.folder;
     currentJob.current = next.job?.id || "";
@@ -545,6 +553,9 @@ export default function App() {
         "PUT",
       );
     const next = await api<Snapshot>("/settings", settings, "PUT");
+    // Everything requested before this answer may describe the old settings.
+    stateApplied.current = ++stateIssued.current;
+    history.current = HISTORY_STEP;
     setState(next);
     setActivity(next.activity || []);
     currentFolder.current = next.settings.folder;
@@ -1082,6 +1093,11 @@ export default function App() {
                     ) : (
                       <Conversation
                         messages={state.messages}
+                        earlier={state.earlier_messages || 0}
+                        loadEarlier={async () => {
+                          history.current += HISTORY_STEP;
+                          await refresh().catch((e) => setError(String(e)));
+                        }}
                         labels={state.agent_labels}
                         t={t}
                       />
@@ -1574,22 +1590,34 @@ export default function App() {
 
 function Conversation({
   messages,
+  earlier,
+  loadEarlier,
   labels,
   t,
 }: {
   messages: Message[];
+  earlier: number;
+  loadEarlier: () => Promise<void>;
   labels?: AgentLabels;
   t: Translate;
 }) {
   const ref = useRef<HTMLDivElement>(null),
     follow = useRef(true);
+  const [loading, setLoading] = useState(false);
+  const seen = useRef({ earlier, height: 0 });
   useLayoutEffect(() => {
-    if (follow.current && ref.current)
-      ref.current.scrollTop = ref.current.scrollHeight;
-  }, [messages.length]);
+    const node = ref.current;
+    if (!node) return;
+    if (follow.current) node.scrollTop = node.scrollHeight;
+    // Keep the reading position when older messages appear above it.
+    else if (earlier < seen.current.earlier)
+      node.scrollTop += node.scrollHeight - seen.current.height;
+    seen.current = { earlier, height: node.scrollHeight };
+  }, [messages.length, earlier]);
   return (
     <div
       className="conversation scrollable"
+      style={{ overflowAnchor: "none" }}
       ref={ref}
       onScroll={() => {
         if (ref.current)
@@ -1601,13 +1629,30 @@ function Conversation({
       }}
     >
       <div className="conversation-inner">
+        {earlier > 0 && (
+          <button
+            className="earlier-messages"
+            disabled={loading}
+            onClick={() => {
+              follow.current = false;
+              if (ref.current) seen.current.height = ref.current.scrollHeight;
+              setLoading(true);
+              void loadEarlier().finally(() => setLoading(false));
+            }}
+          >
+            {t(
+              `Show earlier messages (${earlier})`,
+              `이전 대화 더 보기 (${earlier}개)`,
+            )}
+          </button>
+        )}
         {messages.map((m, i) =>
           m.role === "You" ? (
-            <div className="user-message" key={i}>
+            <div className="user-message" key={earlier + i}>
               <div>{m.text}</div>
             </div>
           ) : (
-            <article className="assistant-message" key={i}>
+            <article className="assistant-message" key={earlier + i}>
               <div className="message-author">
                 <AgentMark agent={m.role} small />
                 <strong>

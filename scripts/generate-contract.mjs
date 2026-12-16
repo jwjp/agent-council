@@ -96,8 +96,16 @@ const paths = {
   "/state": {
     get: {
       operationId: "snapshot",
+      parameters: [
+        {
+          name: "history",
+          in: "query",
+          description: "How many recent messages to include.",
+          schema: { type: "integer", minimum: 1, maximum: 5000, default: 200 },
+        },
+      ],
       description:
-        "Settings, current project messages, latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; full durable history remains available through SSE replay.",
+        "Settings, recent project messages with earlier_messages counting the ones left out, latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; SSE replay adds the full progress of the latest 20 jobs in each project; older finished jobs keep phases, reviews and usage.",
       responses,
     },
   },

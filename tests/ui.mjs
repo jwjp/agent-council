@@ -616,7 +616,7 @@ try {
   await page.getByRole("button", { name: "Split view", exact: true }).click();
   pass("Conversation and split view switch separately");
   await page.screenshot({ path: ".runtime-test/ui-split.png" });
-  await page.route("**/v1/state", async (route) => {
+  await page.route("**/v1/state*", async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     data.limits.claude = {
@@ -722,7 +722,7 @@ try {
     .poll(() => reportScroll.evaluate((el) => el.scrollTop))
     .toBeLessThan(beforeScroll);
   pass("Wheel over a Markdown table scrolls its report pane upward");
-  await page.unroute("**/v1/state");
+  await page.unroute("**/v1/state*");
   await page.setViewportSize({ width: 680, height: 540 });
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const modal = await page.getByRole("dialog").boundingBox();
@@ -924,6 +924,60 @@ try {
   await expect(page.getByRole("table", { name: "Stage comparison" })).toContainText("discussion");
   await page.screenshot({ path: ".runtime-test/ui-ab-comparison.png" });
   pass("A/B comparison accepts only matched fresh-context jobs and separates prompt size from reported tokens");
+  const otherProject = join(root, "other-project");
+  mkdirSync(otherProject);
+  let held;
+  const slowRefresh = new Promise((resolve) => (held = resolve));
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  let first = true;
+  await page.route("**/v1/state*", async (route) => {
+    const response = await route.fetch();
+    if (first) {
+      first = false;
+      held();
+      await released;
+    }
+    await route.fulfill({ response });
+  });
+  await req("/jobs", { request: "SLOW_REFRESH", request_id: "slow-refresh" });
+  await slowRefresh;
+  await expect
+    .poll(async () => (await req("/state")).job.status, { timeout: 15000 })
+    .toBe("done");
+  await pause(500);
+  page.once("dialog", (dialog) => dialog.accept(otherProject));
+  await page.locator(".breadcrumb").click();
+  await expect(page.locator(".breadcrumb")).toContainText("other-project");
+  release();
+  await pause(500);
+  await expect(page.locator(".breadcrumb")).toContainText("other-project");
+  await page.unroute("**/v1/state*");
+  pass("A slow refresh cannot bring back the previously open project");
+  await req("/settings", { ...(await req("/state")).settings, folder: project }, "PUT");
+  const whole = (await req("/state")).messages;
+  await page.route("**/v1/state?history=200", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.earlier_messages = json.messages.length - 2;
+    json.messages = json.messages.slice(-2);
+    await route.fulfill({ response, json });
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Conversation", exact: true }).click();
+  const shown = page.locator(".conversation .user-message, .conversation .assistant-message");
+  await expect(shown).toHaveCount(2);
+  await page
+    .getByRole("button", { name: `Show earlier messages (${whole.length - 2})` })
+    .click();
+  await expect(shown).toHaveCount(whole.length);
+  await expect(page.locator(".earlier-messages")).toHaveCount(0);
+  assert.ok(
+    await page.locator(".conversation").evaluate((node) => node.scrollTop > 0),
+    "Loading earlier messages moved the reading position",
+  );
+  await page.unroute("**/v1/state?history=200");
+  pass("Earlier messages load on request without moving the reading position");
   assert.deepEqual(errors, [], "Unexpected browser exceptions");
   pass("No unhandled browser errors");
   console.log(`${checks} UI checks passed`);

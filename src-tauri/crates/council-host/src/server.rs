@@ -138,8 +138,20 @@ pub fn router(s: Server) -> Router {
         )
         .with_state(s)
 }
-async fn snapshot(State(s): State<Server>) -> ApiResult {
-    Ok(Json(s.engine.state()?))
+/// Runs database and launcher work off the async workers, so it cannot stall
+/// cancellation or event streams.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
+}
+#[derive(Deserialize)]
+struct History {
+    history: Option<usize>,
+}
+async fn snapshot(State(s): State<Server>, Query(q): Query<History>) -> ApiResult {
+    let history = q.history.unwrap_or(crate::engine::RECENT_MESSAGES);
+    Ok(Json(blocking(move || s.engine.state(history)).await?))
 }
 async fn job_changes(
     State(s): State<Server>,
@@ -225,8 +237,13 @@ async fn job_assessment(
     Ok(Json(json!({"ok":true})))
 }
 async fn settings(State(s): State<Server>, Json(config): Json<Settings>) -> ApiResult {
-    s.engine.save_settings(config)?;
-    Ok(Json(s.engine.state()?))
+    Ok(Json(
+        blocking(move || {
+            s.engine.save_settings(config)?;
+            s.engine.state(crate::engine::RECENT_MESSAGES)
+        })
+        .await?,
+    ))
 }
 fn account_reply(value: impl serde::Serialize) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
@@ -369,13 +386,17 @@ struct Start {
     fresh_context: bool,
 }
 async fn start(State(s): State<Server>, Json(input): Json<Start>) -> ApiResult {
-    Ok(Json(json!(s.engine.start(
-        input.request,
-        input.request_id,
-        &input.attachments,
-        input.evidence_mode,
-        input.fresh_context,
-    )?)))
+    let job = blocking(move || {
+        s.engine.start(
+            input.request,
+            input.request_id,
+            &input.attachments,
+            input.evidence_mode,
+            input.fresh_context,
+        )
+    })
+    .await?;
+    Ok(Json(json!(job)))
 }
 async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> ApiResult {
     s.engine.cancel(&id)?;
@@ -436,6 +457,12 @@ pub async fn serve() -> Result<()> {
     let engine = Engine::new()?;
     let companion = crate::companion::Companion::new(engine.clone())?;
     tokio::spawn(companion.clone().run());
+    let history = engine.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = history.store.trim_progress() {
+            eprintln!("Cannot trim old progress: {error}");
+        }
+    });
     let path = data_dir().join("runtime.json");
     let temp = data_dir().join("runtime.json.tmp");
     {

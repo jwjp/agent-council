@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub const AGENTS: [&str; 6] = ["codex", "claude", "agy", "grok", "agent", "gemini"];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RUNTIME_REVISION: u32 = 20;
+pub const RUNTIME_REVISION: u32 = 21;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
