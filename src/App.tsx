@@ -31,6 +31,7 @@ import {
   Square,
   SquareTerminal,
   Sun,
+  UsersRound,
   X,
   Activity as ActivityIcon,
   Wifi,
@@ -72,6 +73,10 @@ import {
 import { FilePreviewProvider, useFileLink } from "./file-preview";
 import { ReportChanges } from "./report-changes";
 import { ReportContent } from "./report-content";
+import { ParallelPane } from "./parallel-pane";
+import type { PaneQuote } from "./pane-quote";
+import { activityPhrase, nextPrompt, visibleActivityText } from "./pane-hints";
+import { LoadingDots } from "./loading-dots";
 import { Usage, cursorCli } from "./usage-panel";
 import {
   ProjectFiles,
@@ -86,6 +91,7 @@ import {
 } from "./project-files";
 
 type Translate = (en: string, ko: string) => string;
+type ParallelThread = "review2" | "review3";
 function AgentMark({
   agent,
   small = false,
@@ -274,8 +280,15 @@ export default function App() {
     [usageAgent, setUsageAgent] = useState(""),
     [side, setSide] = useState(true),
     [split, setSplit] = useState(
-      () => localStorage.getItem("split") !== "false",
-    );
+      () => localStorage.getItem("split") === "true",
+    ),
+    [parallelThreads, setParallelThreads] = useState<ParallelThread[]>(() => {
+      const saved = localStorage.getItem("parallel-threads")?.split(",") || [];
+      return [...new Set(saved.filter((thread): thread is ParallelThread => thread === "review2" || thread === "review3"))].slice(0, 2);
+    }),
+    [parallelQuote, setParallelQuote] = useState<PaneQuote | null>(null);
+  const [sendAll, setSendAll] = useState(false);
+  const [mobilePane, setMobilePane] = useState<"main" | ParallelThread>("main");
   const [left, setLeft] = useState(""),
     [right, setRight] = useState("council"),
     [activity, setActivity] = useState<Activity[]>([]),
@@ -298,6 +311,13 @@ export default function App() {
     (en, ko) => (state?.settings.language === "한국어" ? ko : en),
     [state?.settings.language],
   );
+  const parallelCount = parallelThreads.length;
+  useEffect(() => {
+    if (parallelCount === 0) setSendAll(false);
+  }, [parallelCount]);
+  useEffect(() => {
+    if (mobilePane !== "main" && !parallelThreads.includes(mobilePane)) setMobilePane("main");
+  }, [mobilePane, parallelThreads]);
   const refresh = useCallback(async () => {
     const seq = ++snapshotSeq.current;
     const next = await api<Snapshot>("/state");
@@ -403,6 +423,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("split", String(split));
   }, [split]);
+  useEffect(() => {
+    localStorage.setItem("parallel-threads", parallelThreads.join(","));
+  }, [parallelThreads]);
   const changeDraft = (text: string, caret?: number) => {
     setDraft(text);
     draftValue.current = text;
@@ -514,6 +537,7 @@ export default function App() {
       busy ||
       !draft.trim() ||
       !state ||
+      !state.settings.coder ||
       state.project_available === false
     )
       return;
@@ -527,11 +551,16 @@ export default function App() {
     setError("");
     try {
       const text = draft.trim();
+      const allAgents = sendAll && parallelCount > 0 && state.settings.coder ? [state.settings.coder, ...parallelThreads.map((thread) => localStorage.getItem(`parallel-agent:${state.settings.folder}:${thread}`) || (thread === "review2" ? secondaryAgents[0] : secondaryAgents[1] || secondaryAgents[0])).filter((name): name is string => !!name)] : [];
+      if (sendAll && parallelCount > 0 && new Set(allAgents).size !== parallelThreads.length + 1) throw new Error(t("Choose a different agent in each pane for shared work.", "공동 작업에는 패널마다 서로 다른 AI를 선택해주세요."));
       if (pendingRequest.current?.text !== text)
         pendingRequest.current = { text, id: crypto.randomUUID() };
       await api("/jobs", {
         request: text,
         request_id: pendingRequest.current.id,
+        agent: state.settings.coder,
+        broadcast_agents: allAgents,
+        broadcast_threads: allAgents.length ? parallelThreads : [],
         attachments: draftAttachments(text, attachmentFingerprints.current),
       });
       pendingRequest.current = null;
@@ -554,7 +583,7 @@ export default function App() {
         "PUT",
       );
     const seq = ++snapshotSeq.current;
-    const next = await api<Snapshot>("/settings", settings, "PUT");
+    const next = await api<Snapshot>("/settings", { ...settings, execution_mode: "review", workers: [], reviewers: [] }, "PUT");
     appliedSeq.current = Math.max(appliedSeq.current, seq);
     setState(next);
     setActivity(next.activity || []);
@@ -574,19 +603,15 @@ export default function App() {
     ? [
         ...new Set([
           ...(state.settings.coder ? [state.settings.coder] : []),
-          ...state.settings.reviewers,
-          ...(state.settings.execution_mode === "delegate"
-            ? state.settings.workers || []
-            : []),
         ]),
       ]
     : [];
   const availableAgents = state ? agentChoices(state.settings) : [];
-  const options = [
+  const secondaryAgents = availableAgents.filter((agent) => agent !== state?.settings.coder);
+  const options: string[] = [
     ...new Set([
       ...participants,
       ...(state?.messages || []).map((m) => m.role).filter(isAgent),
-      ...(state?.settings.reviewers.length ? ["council"] : []),
     ]),
   ];
   const selectedLeft = options.includes(left)
@@ -598,6 +623,9 @@ export default function App() {
     ? right
     : options.find((a) => a !== selectedLeft) || selectedLeft;
   const activeActivity = activity.filter((e) => e.job === state?.job?.id);
+  const lastAction = activeActivity.filter((event) => event.kind === "phase" || event.kind === "tool" || event.kind === "note").at(-1);
+  const mainAnswer = state?.messages.slice().reverse().find((message) => message.role !== "You");
+  const suggestedPrompt = busy ? "" : nextPrompt(!!mainAnswer, state?.settings.language === "한국어", undefined, (state?.messages || []).filter((message) => message.role === "You").map((message) => message.text));
   const needsInput =
     state?.job &&
     workflowProgress(state.job, activeActivity, state.settings).stage ===
@@ -730,7 +758,7 @@ export default function App() {
             </div>
           )}
         </div>
-        <div className="app-body">
+        <div className={"app-body " + (parallelCount ? "parallel-open" : "")} data-mobile-pane={mobilePane}>
           <aside className={side ? "sidebar" : "sidebar collapsed"}>
             <div className="sidebar-head">
               <button
@@ -744,7 +772,7 @@ export default function App() {
             </div>
             <button
               className="nav-item active"
-              onClick={() => input.current?.focus()}
+              onClick={() => { setMobilePane("main"); input.current?.focus(); }}
             >
               <MessageSquare size={17} />
               {side && t("Council", "대화")}
@@ -775,40 +803,6 @@ export default function App() {
                       t("Choose a folder", "폴더를 선택하세요")}
                   </span>
                 </button>
-                <div className="project-sub">
-                  {t(
-                    "One conversation, shared context.",
-                    "대화의 맥락을 이어갑니다.",
-                  )}
-                </div>
-                <div className="sidebar-section">
-                  {t("YOUR TEAM", "참여 에이전트")}
-                </div>
-                <div className="team-list">
-                  {participants.map((a) => (
-                    <div key={a}>
-                      <AgentMark agent={a} small />
-                      <span>{agentName(a, state?.agent_labels)}</span>
-                      <span className="team-role">
-                        {a === state?.settings.coder
-                          ? t("Lead", "담당")
-                          : state?.settings.execution_mode === "delegate" &&
-                              state.settings.workers?.includes(a)
-                            ? t("Worker", "작업자")
-                            : t("Review", "검토")}
-                      </span>
-                    </div>
-                  ))}
-                  {!participants.length && (
-                    <button
-                      className="text-button"
-                      onClick={() => setModal("team")}
-                    >
-                      {t("Select your agents", "에이전트 선택")}
-                      <ChevronRight size={13} />
-                    </button>
-                  )}
-                </div>
               </>
             )}
             <div className="sidebar-bottom">
@@ -829,8 +823,13 @@ export default function App() {
               )}
             </div>
           </aside>
+          {parallelCount > 0 && <nav className="mobile-pane-tabs" aria-label={t("Conversation panes", "대화 패널")}>
+            <button type="button" className={mobilePane === "main" ? "selected" : ""} aria-current={mobilePane === "main" ? "page" : undefined} onClick={() => setMobilePane("main")}>01 · {t("Main", "메인")}</button>
+            {parallelThreads.map((thread) => <button type="button" key={thread} className={mobilePane === thread ? "selected" : ""} aria-current={mobilePane === thread ? "page" : undefined} onClick={() => setMobilePane(thread)}>{thread === "review2" ? "02" : "03"} · {t("Pane", "패널")}</button>)}
+          </nav>}
           <main className="workspace">
             <header className="workspace-header">
+              {parallelCount > 0 && <span className="parallel-main-label">01 · {t("Main", "메인")}</span>}
               <button
                 className="breadcrumb"
                 title={state?.settings.folder}
@@ -849,6 +848,14 @@ export default function App() {
                 </span>
               )}
               <div className="grow" />
+              <button className="view-button" onClick={() => {
+                const next = parallelThreads.includes("review2") ? "review3" : "review2";
+                setParallelThreads((threads) => threads.length >= 2 ? threads : [...threads, next]);
+                setMobilePane(next);
+                setSplit(false);
+              }} disabled={parallelCount >= 2} title={t("Open another conversation", "다른 대화 패널 열기")}>
+                <Plus size={15} /><span>{t("New pane", "패널 추가")}</span>
+              </button>
               <button
                 className={"view-button " + (filePanel ? "selected" : "")}
                 onClick={() => setFilePanel(!filePanel)}
@@ -857,7 +864,7 @@ export default function App() {
                 <Folder size={15} />
                 <span>{t("Files", "파일")}</span>
               </button>
-              {!!state?.messages.length && (
+              {!!state?.messages.length && !parallelCount && (
                 <button
                   className={"view-button " + (split ? "selected" : "")}
                   onClick={() => setSplit(!split)}
@@ -925,55 +932,7 @@ export default function App() {
             ) : (
               <>
                 {!state.messages.length ? (
-                  <div className="empty">
-                    <div className="hero-symbol">
-                      <span />
-                      <span />
-                      <span />
-                    </div>
-                    <div className="eyebrow">AGENT COUNCIL</div>
-                    <h1>
-                      {t(
-                        "Good ideas. Better together.",
-                        "함께 생각하고, 더 나은 코드로.",
-                      )}
-                    </h1>
-                    <p>
-                      {t(
-                        "One agent builds. Fresh perspectives make it better.",
-                        "코딩부터 검수까지, 하나의 대화에서 이어가세요.",
-                      )}
-                    </p>
-                    <div className="suggestions">
-                      {[
-                        [
-                          t("Explore this project", "프로젝트 분석"),
-                          t(
-                            "Analyze this project and explain its structure, current behavior, and useful improvements.",
-                            "이 프로젝트의 구조와 현재 동작을 분석하고 개선할 부분을 알려줘.",
-                          ),
-                        ],
-                        [
-                          t("Review recent changes", "변경 사항 검수"),
-                          t(
-                            "Review recent changes for mistakes and missing tests. Do not modify files.",
-                            "최근 변경 사항에 실수나 빠진 테스트가 있는지 검수해줘. 파일은 수정하지 마.",
-                          ),
-                        ],
-                      ].map(([label, prompt]) => (
-                        <button
-                          key={label}
-                          onClick={() => {
-                            changeDraft(prompt);
-                            input.current?.focus();
-                          }}
-                        >
-                          {label}
-                          <ArrowUpRight size={14} />
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  <div className="empty simple-empty"><p>{t("What would you like to work on?", "어떤 작업을 해볼까요?")}</p></div>
                 ) : (
                   <>
                     {state.job && (
@@ -1002,7 +961,7 @@ export default function App() {
                             : t(
                                 (
                                   {
-                                    running: "In progress",
+                                    running: "On the trail",
                                     done: "Complete",
                                     failed: "Needs attention",
                                     cancelled: "Cancelled",
@@ -1011,7 +970,7 @@ export default function App() {
                                 )[state.job.status] || state.job.status,
                                 (
                                   {
-                                    running: "진행 중",
+                                    running: "단서 찾는 중",
                                     done: "완료",
                                     failed: "확인 필요",
                                     cancelled: "취소됨",
@@ -1019,16 +978,11 @@ export default function App() {
                                   } as Record<string, string>
                                 )[state.job.status] || state.job.status,
                               )}
+                          {busy && <LoadingDots />}
                         </span>
                       </div>
                     )}
-                    <WorkflowProgress
-                      job={state.job}
-                      events={activeActivity}
-                      settings={state.settings}
-                      labels={state.agent_labels}
-                      t={t}
-                    />
+                    {state.job && !state.job.desktop_mode && <WorkflowProgress job={state.job} events={activeActivity} settings={state.settings} labels={state.agent_labels} t={t} />}
                     {split ? (
                       <div
                         className="split-workspace"
@@ -1089,12 +1043,21 @@ export default function App() {
                         omitted={state.messages_omitted || 0}
                         labels={state.agent_labels}
                         t={t}
+                        onAsk={(message) => {
+                          setParallelThreads((threads) => threads.includes("review2") ? threads : [...threads, "review2"]);
+                          setMobilePane("review2");
+                          setSplit(false);
+                          const name = agentName(message.role, state.agent_labels);
+                          const excerpt = message.text.slice(0, 4000) + (message.text.length > 4000 ? t("\n[Excerpt ends here]", "\n[여기까지 발췌]") : "");
+                          setParallelQuote({ id: Date.now(), folder: state.settings.folder, source: name, excerpt });
+                        }}
                       />
                     )}
                   </>
                 )}
                 <div className="composer-area">
-                  {!!state.messages.length && (
+                  {busy && <div className="request-activity" aria-live="polite"><span className="pulse-dot" /><span>{activityPhrase(lastAction, state.settings.language === "한국어")}<LoadingDots /></span></div>}
+                  {!!state.messages.length && !state.job?.desktop_mode && (
                     <div className="agent-status-strip">
                       {participants.map((a) => {
                         const p = latestPhase(activeActivity, a);
@@ -1185,10 +1148,7 @@ export default function App() {
                     <textarea
                       ref={input}
                       value={draft}
-                      placeholder={t(
-                        "Ask, build, or get a fresh perspective…",
-                        "질문하거나, 만들거나, 새로운 의견을 구해보세요…",
-                      )}
+                      placeholder={suggestedPrompt || t("Ask a follow-up…", "다음 질문을 입력하세요…")}
                       onChange={(e) =>
                         changeDraft(e.target.value, e.target.selectionStart)
                       }
@@ -1203,6 +1163,11 @@ export default function App() {
                         );
                       }}
                       onKeyDown={(e) => {
+                        if (e.key === "Tab" && suggestedPrompt && !draft.trim() && !mention && !e.nativeEvent.isComposing && !composition.current && e.keyCode !== 229) {
+                          e.preventDefault();
+                          changeDraft(suggestedPrompt);
+                          return;
+                        }
                         if (e.key === "Enter" && e.altKey && !e.nativeEvent.isComposing && !composition.current && e.keyCode !== 229) {
                           e.preventDefault();
                           const target = e.currentTarget;
@@ -1264,6 +1229,7 @@ export default function App() {
                       }}
                       rows={3}
                     />
+                    {!draft.trim() && suggestedPrompt && <kbd className="suggestion-key" aria-hidden="true">Tab</kbd>}
                     <div className="composer-tools">
                       {chooser && (
                         <>
@@ -1274,11 +1240,11 @@ export default function App() {
                           <div className="quick-chooser dropdown" role="menu">
                             <header>
                               {chooser === "lead"
-                                ? t("Lead agent", "담당 AI")
+                                ? t("Main agent", "메인 AI")
                                 : t("Execution permissions", "실행 권한")}
                             </header>
                             {chooser === "lead"
-                              ? [...availableAgents, null].map((a) => (
+                              ? availableAgents.map((a) => (
                                   <button
                                     key={a || "none"}
                                     onClick={() => {
@@ -1286,25 +1252,14 @@ export default function App() {
                                       void saveSettings({
                                         ...state.settings,
                                         coder: a,
-                                        execution_mode: a
-                                          ? state.settings.execution_mode
-                                          : "review",
-                                        workers: (
-                                          state.settings.workers || []
-                                        ).filter((r) => r !== a),
-                                        reviewers:
-                                          state.settings.reviewers.filter(
-                                            (r) => r !== a,
-                                          ),
+                                        execution_mode: "review",
+                                        workers: [],
+                                        reviewers: [],
                                       }).catch((e) => setError(String(e)));
                                     }}
                                   >
-                                    {a && <AgentMark agent={a} small />}
-                                    <span>
-                                      {a
-                                        ? agentName(a, state?.agent_labels)
-                                        : t("Review only", "검토만 진행")}
-                                    </span>
+                                    <AgentMark agent={a} small />
+                                    <span>{agentName(a, state?.agent_labels)}</span>
                                     {state.settings.coder === a && (
                                       <Check size={13} />
                                     )}
@@ -1331,8 +1286,8 @@ export default function App() {
                                             )
                                           : scope === "coder"
                                             ? t(
-                                                "Full access · lead agent",
-                                                "전체 권한 · 담당 AI",
+                                                "Full access · main agent",
+                                                "전체 권한 · 메인 AI",
                                               )
                                             : t(
                                                 "Standard permissions",
@@ -1353,14 +1308,14 @@ export default function App() {
                               }}
                             >
                               <Settings2 size={13} />
-                              {t("Manage review team", "검토 AI 구성")}
+                              {t("Agent settings", "AI 설정")}
                             </button>
                           </div>
                         </>
                       )}
                       <button
                         className="composer-agent"
-                        aria-label={t("Choose lead agent", "담당 AI 선택")}
+                        aria-label={t("Choose main agent", "메인 AI 선택")}
                         onClick={() =>
                           setChooser(chooser === "lead" ? null : "lead")
                         }
@@ -1393,16 +1348,17 @@ export default function App() {
                           state.settings.permissions === "all"
                             ? "Full access · all"
                             : state.settings.permissions === "coder"
-                              ? "Full access · coder"
+                              ? "Full access · main agent"
                               : "Standard",
                           state.settings.permissions === "all"
                             ? "전체 권한 · 모든 AI"
                             : state.settings.permissions === "coder"
-                              ? "전체 권한 · 코더"
+                              ? "전체 권한 · 메인 AI"
                               : "기본 권한",
                         )}
                       </button>
                       <div className="grow" />
+                      {parallelCount > 0 && <button type="button" className={"send-all" + (sendAll ? " active" : "")} aria-pressed={sendAll} title={t("Send this request to every open agent", "이 요청을 열린 모든 AI에게 보내기")} onClick={() => setSendAll((value) => !value)}><UsersRound size={14} /><span>{t("Work together", "함께 작업")}</span><small>{parallelCount + 1}</small></button>}
                       {busy ? (
                         <button
                           className="send-button stop"
@@ -1423,6 +1379,7 @@ export default function App() {
                             !draft.trim() ||
                             sending ||
                             !connected ||
+                            !state.settings.coder ||
                             state?.project_available === false
                           }
                           onClick={() => void send()}
@@ -1432,9 +1389,11 @@ export default function App() {
                       )}
                     </div>
                   </div>
-                  <div className="composer-caption">
+                  <div className={"composer-caption" + (sendAll && parallelCount > 0 ? " shared" : "")}>
                     <span>
-                      {busy
+                      {sendAll && parallelCount > 0
+                        ? t(`${parallelCount + 1} agents will each work on this request. The main agent combines the results.`, `${parallelCount + 1}명의 AI가 이 요청을 각자 처리하고, 메인 AI가 결과를 합칩니다.`)
+                        : busy
                         ? t(
                             "Work continues even when you close this window.",
                             "창을 닫아도 작업은 계속됩니다.",
@@ -1444,14 +1403,17 @@ export default function App() {
                             "Enter 전송 · Shift / Alt + Enter 줄바꿈",
                           )}
                     </span>
-                    <span>
-                      {t("Local engine · Rust", "로컬 실행 엔진 · Rust")}
-                    </span>
                   </div>
                 </div>
               </>
             )}
           </main>
+          {parallelCount > 0 && state && <div className="parallel-stack">
+            {parallelThreads.map((thread) => <ParallelPane key={`${state.settings.folder}:${thread}`} thread={thread} folder={state.settings.folder} ko={state.settings.language === "한국어"} agents={availableAgents} preferredAgent={thread === "review2" ? secondaryAgents[0] || availableAgents[0] || "" : secondaryAgents[1] || secondaryAgents[0] || availableAgents[0] || ""} mainSpeaker={mainAnswer ? agentName(mainAnswer.role, state.agent_labels) : ""} quote={thread === "review2" ? parallelQuote : null} onQuoteReceived={() => setParallelQuote(null)} sharedDraft={sendAll ? draft : null} sharedJob={state.job?.broadcast_agents?.length ? state.job : null} sharedEvents={activeActivity} onClose={() => {
+              setParallelThreads((threads) => threads.filter((item) => item !== thread));
+              if (thread === "review2") setParallelQuote(null);
+            }} />)}
+          </div>}
         </div>
         <footer className="statusbar">
           <button
@@ -1525,11 +1487,13 @@ function Conversation({
   omitted,
   labels,
   t,
+  onAsk,
 }: {
   messages: Message[];
   omitted: number;
   labels?: AgentLabels;
   t: Translate;
+  onAsk?: (message: Message) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null),
     follow = useRef(true);
@@ -1581,6 +1545,7 @@ function Conversation({
                 >
                   <Copy size={13} />
                 </button>
+                {onAsk && m.stage !== "error" && <button className="icon-button copy-button" title={t("Ask in another pane", "다른 패널에 묻기")} onClick={() => onAsk(m)}><MessageSquare size={13} /></button>}
               </div>
               {m.stage === "error" ? (
                 <AgentProblem message={m.text} agent={m.role} t={t} />
@@ -1599,6 +1564,8 @@ function Conversation({
   );
 }
 function stageLabel(stage: string, t: Translate) {
+  if (stage.startsWith("proposal:"))
+    return t("Proposal", "제안");
   if (stage.startsWith("delegate:"))
     return `${t("Delegated task", "위임 작업")} ${stage.split(":")[1]}`;
   return (
@@ -1983,12 +1950,9 @@ function SettingsModal({
   return (
     <Modal
       title={
-        onlyAgents ? t("Agent team", "에이전트 구성") : t("Settings", "설정")
+        onlyAgents ? t("Agents", "에이전트") : t("Settings", "설정")
       }
-      subtitle={t(
-        "Your workspace, your team, your way.",
-        "작업 공간과 함께할 에이전트를 설정하세요.",
-      )}
+      subtitle={onlyAgents ? undefined : t("Workspace preferences", "작업 공간 설정")}
       close={close}
       wide
     >
@@ -2021,36 +1985,6 @@ function SettingsModal({
         <div className="settings-content scrollable">
           {tab === "agents" && (
             <>
-              <section>
-                <h3>{t("Execution mode", "실행 모드")}</h3>
-                <select
-                  aria-label={t("Execution mode", "실행 모드")}
-                  value={value.execution_mode || "review"}
-                  onChange={(e) =>
-                    update({
-                      execution_mode: e.target
-                        .value as Settings["execution_mode"],
-                      coder:
-                        e.target.value === "delegate"
-                          ? value.coder || "claude"
-                          : value.coder,
-                    })
-                  }
-                >
-                  <option value="review">
-                    {t("Lead and review", "담당자 작업·검수")}
-                  </option>
-                  <option value="delegate">
-                    {t("Delegation", "위임 모드")}
-                  </option>
-                </select>
-                <p>
-                  {t(
-                    "In delegation mode the lead plans assignments, independent workers run in separate working copies (up to 2 at once), changes are applied in order, and the lead integrates the results. Independent reviewers inspect afterwards.",
-                    "위임 모드에서는 담당자가 범위를 판단해 작업을 분배하고, 독립 작업은 별도 폴더에서 최대 2개까지 동시에 실행하고 변경분을 순서대로 반영한 뒤 담당자가 통합합니다. 독립 검수자는 그 결과를 검토합니다.",
-                  )}
-                </p>
-              </section>
               <section className="agent-account-providers">
                 {accountProviders.map((provider) => (
                   <AgentAccounts
@@ -2064,12 +1998,7 @@ function SettingsModal({
               </section>
               <section>
                 <h3>
-                  {t("Lead agent", "담당 AI")}
-                  <span className="optional">
-                    {value.execution_mode === "delegate"
-                      ? t("Required", "필수")
-                      : t("Optional", "선택 사항")}
-                  </span>
+                  {t("Main agent", "메인 AI")}
                 </h3>
                 <p>
                   {t(
@@ -2078,10 +2007,7 @@ function SettingsModal({
                   )}
                 </p>
                 <div className="agent-choices">
-                  {[
-                    ...choices,
-                    ...(value.execution_mode === "delegate" ? [] : [null]),
-                  ].map((a) => (
+                  {choices.map((a) => (
                     <button
                       className={
                         "agent-choice " + (value.coder === a ? "chosen" : "")
@@ -2090,143 +2016,16 @@ function SettingsModal({
                       onClick={() =>
                         update({
                           coder: a,
-                          workers: (value.workers || []).filter((r) => r !== a),
-                          reviewers: value.reviewers.filter((r) => r !== a),
+                          workers: [],
+                          reviewers: [],
                         })
                       }
                     >
-                      {a ? (
-                        <AgentMark agent={a} small />
-                      ) : (
-                        <MessageSquare size={16} />
-                      )}
-                      <span>
-                        {a
-                          ? agentName(a, labels)
-                          : t("Review only", "검수 전용")}
-                      </span>
+                      <AgentMark agent={a} small />
+                      <span>{agentName(a, labels)}</span>
                       {value.coder === a && <Check size={14} />}
                     </button>
                   ))}
-                </div>
-              </section>
-              {value.execution_mode === "delegate" && (
-                <section className="worker-team">
-                  <h3>
-                    {t("Workers", "작업자")}{" "}
-                    <span className="optional">
-                      {value.workers?.length || 0} {t("selected", "명 선택")}
-                    </span>
-                  </h3>
-                  <p>
-                    {t(
-                      "The lead selects only the workers needed for the request. With no workers, the lead handles the task directly. File assignments guide execution; they do not sandbox full-access tools.",
-                      "담당자가 요청에 필요한 작업자만 선택합니다. 작업자를 선택하지 않으면 담당자가 직접 처리합니다. 파일 지정은 작업 지침이며 전체 권한 도구를 격리하지 않습니다.",
-                    )}
-                  </p>
-                  <div className="review-choices">
-                    {choices.map((a) => {
-                      const selected = value.workers?.includes(a) || false;
-                      return (
-                        <button
-                          key={a}
-                          disabled={value.coder === a}
-                          aria-pressed={selected}
-                          className={
-                            "review-choice " + (selected ? "chosen" : "")
-                          }
-                          onClick={() =>
-                            update({
-                              workers: selected
-                                ? value.workers?.filter((r) => r !== a)
-                                : [...(value.workers || []), a],
-                              reviewers: value.reviewers.filter((r) => r !== a),
-                            })
-                          }
-                        >
-                          <AgentMark agent={a} />
-                          <div>
-                            <strong>{agentName(a, labels)}</strong>
-                            <small>
-                              {t("Implementation worker", "구현 작업자")}
-                            </small>
-                          </div>
-                          <span
-                            className={
-                              "check-box " + (selected ? "checked" : "")
-                            }
-                          >
-                            {selected && <Check size={11} />}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-              <section>
-                <h3>
-                  {t("Review team", "검토 AI")}
-                  <span className="optional">
-                    {value.reviewers.length} {t("selected", "명 선택")}
-                  </span>
-                </h3>
-                <p>
-                  {t(
-                    "Independent opinions, followed by a shared discussion.",
-                    "각자의 의견을 제시하고, 함께 검토해 최종 결과를 정리합니다.",
-                  )}
-                </p>
-                <div className="review-choices">
-                  {choices.map((a) => {
-                    const selected = value.reviewers.includes(a),
-                      coder = value.coder === a,
-                      installed = detected.find((d) => d.id === a)?.installed,
-                      newProfile = isAgentProfile(a) && installed === undefined;
-                    return (
-                      <button
-                        key={a}
-                        disabled={coder}
-                        className={
-                          "review-choice " + (selected ? "chosen" : "")
-                        }
-                        onClick={() =>
-                          update({
-                            reviewers: selected
-                              ? value.reviewers.filter((r) => r !== a)
-                              : [...value.reviewers, a],
-                            workers: (value.workers || []).filter(
-                              (r) => r !== a,
-                            ),
-                          })
-                        }
-                      >
-                        <AgentMark agent={a} />
-                        <div>
-                          <strong>{agentName(a, labels)}</strong>
-                          <small>
-                            {coder
-                              ? t("Coding agent", "코딩 담당")
-                              : newProfile
-                                ? t("Ready to connect", "연결 준비됨")
-                                : isAgentProfile(a) && !installed
-                                  ? t(
-                                      "Check CLI and folder",
-                                      "CLI와 폴더 확인 필요",
-                                    )
-                                  : installed
-                                    ? t("CLI detected", "CLI 감지됨")
-                                    : t("CLI not found", "CLI 설치 필요")}
-                          </small>
-                        </div>
-                        <span
-                          className={"check-box " + (selected ? "checked" : "")}
-                        >
-                          {selected && <Check size={11} />}
-                        </span>
-                      </button>
-                    );
-                  })}
                 </div>
               </section>
               <section className="permissions-section">
@@ -2254,7 +2053,7 @@ function SettingsModal({
                     {t("Standard permissions", "기본 권한")}
                   </option>
                   <option value="coder">
-                    {t("Full access · coder", "전체 권한 · 코더")}
+                    {t("Full access · main agent", "전체 권한 · 메인 AI")}
                   </option>
                   <option value="all">
                     {t("Full access · all agents", "전체 권한 · 모든 AI")}
@@ -2263,8 +2062,8 @@ function SettingsModal({
                 {value.permissions === "all" && (
                   <div className="permission-note">
                     {t(
-                      "Reviewers are instructed to give opinions. Full access also permits their tools to modify files.",
-                      "검수자는 의견만 제시하도록 지시받지만, 전체 권한에서는 도구의 파일 수정도 허용됩니다.",
+                      "Full access can let agents write outside their working copies. Separate copies are not security isolation.",
+                      "전체 권한을 사용하면 AI가 작업 복사본 밖에도 쓸 수 있습니다. 별도 복사본은 보안 격리가 아닙니다.",
                     )}
                   </div>
                 )}

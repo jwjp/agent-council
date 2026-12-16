@@ -134,16 +134,24 @@ impl Store {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<Message>, usize)> {
+        self.thread_messages(folder, "main", limit, max_bytes)
+    }
+    pub fn thread_messages(
+        &self,
+        folder: &str,
+        thread: &str,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Message>, usize)> {
         let db = self.0.lock().unwrap();
         let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM messages WHERE folder=?",
-            [folder_key(folder)],
+            "SELECT COUNT(*) FROM messages WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=?",
+            params![folder_key(folder), thread],
             |r| r.get(0),
         )?;
-        let mut s =
-            db.prepare("SELECT value FROM messages WHERE folder=? ORDER BY id DESC LIMIT ?")?;
+        let mut s = db.prepare("SELECT value FROM messages WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=? ORDER BY id DESC LIMIT ?")?;
         let newest = s
-            .query_map(params![folder_key(folder), limit as i64], |r| {
+            .query_map(params![folder_key(folder), thread, limit as i64], |r| {
                 r.get::<_, String>(0)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -188,6 +196,7 @@ impl Store {
             ],
         )?;
         let message = Message {
+            thread: job.thread.clone(),
             role: "You".into(),
             text: job.request.clone(),
             report_summary: None,
@@ -198,6 +207,15 @@ impl Store {
             "INSERT INTO messages(folder,value) VALUES(?,?)",
             params![folder_key(&job.folder), serde_json::to_string(&message)?],
         )?;
+        for thread in &job.broadcast_threads {
+            let mut shared = message.clone();
+            shared.thread = thread.clone();
+            shared.stage = "shared-request".into();
+            tx.execute(
+                "INSERT INTO messages(folder,value) VALUES(?,?)",
+                params![folder_key(&job.folder), serde_json::to_string(&shared)?],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -222,10 +240,13 @@ impl Store {
         self.job_rows("SELECT value FROM jobs WHERE status='running'", [])
     }
     pub fn latest_job(&self, folder: &str) -> Result<Option<Job>> {
+        self.latest_thread_job(folder, "main")
+    }
+    pub fn latest_thread_job(&self, folder: &str, thread: &str) -> Result<Option<Job>> {
         Ok(self
             .job_rows(
-                "SELECT value FROM jobs WHERE folder=? ORDER BY rowid DESC LIMIT 1",
-                [folder_key(folder)],
+                "SELECT value FROM jobs WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=? ORDER BY rowid DESC LIMIT 1",
+                params![folder_key(folder), thread],
             )?
             .pop())
     }
@@ -235,9 +256,12 @@ impl Store {
             .pop())
     }
     pub fn running_in(&self, folder: &str) -> Result<bool> {
+        self.running_in_thread(folder, "main")
+    }
+    pub fn running_in_thread(&self, folder: &str, thread: &str) -> Result<bool> {
         Ok(self.0.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE folder=? AND status='running')",
-            [folder_key(folder)],
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE folder=? AND status='running' AND COALESCE(json_extract(value,'$.thread'),'main')=?)",
+            params![folder_key(folder), thread],
             |r| r.get(0),
         )?)
     }
@@ -604,7 +628,11 @@ mod tests {
         Job {
             id: id.into(),
             folder: folder.into(),
+            thread: "main".into(),
             request: format!("request {id}"),
+            broadcast_agents: Vec::new(),
+            broadcast_threads: Vec::new(),
+            desktop_mode: false,
             files: Vec::new(),
             evidence_mode: crate::model::EvidenceMode::Compact,
             fresh_context: false,
@@ -636,6 +664,7 @@ mod tests {
         let folder = home();
         for i in 0..50 {
             let message = Message {
+                thread: "main".into(),
                 role: "codex".into(),
                 text: format!("{i}:{}", "y".repeat(100)),
                 report_summary: None,
@@ -648,11 +677,48 @@ mod tests {
         assert_eq!((messages.len(), omitted), (10, 40));
         assert!(messages[0].text.starts_with("40:") && messages[9].text.starts_with("49:"));
         // The byte budget trims oldest-first but always keeps the newest message.
-        let unit = serde_json::to_string(&messages[9]).unwrap().len();
-        let (messages, omitted) = s.recent_messages(&folder, 10, unit * 2 + 1).unwrap();
+        let newest_two_bytes = messages[8..]
+            .iter()
+            .map(|message| serde_json::to_string(message).unwrap().len())
+            .sum::<usize>();
+        let (messages, omitted) = s.recent_messages(&folder, 10, newest_two_bytes).unwrap();
         assert_eq!((messages.len(), omitted), (2, 48));
         let (messages, _) = s.recent_messages(&folder, 10, 1).unwrap();
         assert!(messages.len() == 1 && messages[0].text.starts_with("49:"));
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn conversations_keep_messages_and_running_jobs_separate() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let s = Store::open(&root).unwrap();
+        let folder = home();
+        let mut main = sample_job("main", &folder, "running");
+        main.request = "Implement feature".into();
+        s.accept(&main).unwrap();
+        let mut review = sample_job("review", &folder, "running");
+        review.thread = "review2".into();
+        review.request = "What did the lead say?".into();
+        s.accept(&review).unwrap();
+        assert_eq!(s.latest_job(&folder).unwrap().unwrap().id, "main");
+        assert_eq!(
+            s.latest_thread_job(&folder, "review2").unwrap().unwrap().id,
+            "review"
+        );
+        assert!(s.running_in_thread(&folder, "main").unwrap());
+        assert!(s.running_in_thread(&folder, "review2").unwrap());
+        assert!(!s.running_in_thread(&folder, "review3").unwrap());
+        assert_eq!(
+            s.recent_messages(&folder, 10, usize::MAX).unwrap().0[0].text,
+            "Implement feature"
+        );
+        assert_eq!(
+            s.thread_messages(&folder, "review2", 10, usize::MAX)
+                .unwrap()
+                .0[0]
+                .text,
+            "What did the lead say?"
+        );
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -701,7 +767,11 @@ mod tests {
             let job = Job {
                 id: "a".into(),
                 folder: home(),
+                thread: "main".into(),
                 request: "hello".into(),
+                broadcast_agents: Vec::new(),
+                broadcast_threads: Vec::new(),
+                desktop_mode: false,
                 files: Vec::new(),
                 evidence_mode: crate::model::EvidenceMode::Compact,
                 fresh_context: false,

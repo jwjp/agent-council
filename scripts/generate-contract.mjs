@@ -97,7 +97,8 @@ const paths = {
     get: {
       operationId: "snapshot",
       description:
-        "Settings, the newest current-project messages (at most 300 and about 3 MB; messages_omitted counts older stored ones), latest job, per-agent/stage job_usage, bounded activity snapshot, usage, durable cursor, project_available and running_jobs count. project_available is false when the selected directory is missing or inaccessible. A council message can include report_summary as a prefix of its full Markdown text. Activity retains each agent's latest complete note, each delegated task's latest phase and up to 40 events of each milestone/tool/usage/error kind; SSE replays retained events; finished jobs beyond the newest 20 per project keep only usage, verdict, workflow, phase, delegation, error and done events.",
+        "Settings, bounded conversation messages, latest job, activity and usage. thread defaults to main; review2 and review3 are independent desktop work conversations. Secondary edits run in retained bounded working copies, outside the original project. project_available is false when the selected directory is missing or inaccessible. Activity and SSE retain actual phase, tool and note events.",
+      parameters: [{ name: "thread", in: "query", schema: { enum: ["main", "review2", "review3"] } }],
       responses,
     },
   },
@@ -154,9 +155,9 @@ const paths = {
   "/draft": {
     put: {
       operationId: "saveDraft",
-      description: "Save the draft in the application database for an absolute project path, including a deleted project directory. No file is written in the project. Existing paths retain canonical identity; missing paths retain their normalized absolute identity.",
+      description: "Save a per-conversation draft in the application database for an absolute project path, including a deleted project directory. thread defaults to main. No file is written in the project. Existing paths retain canonical identity; missing paths retain their normalized absolute identity.",
       requestBody: body({
-        ...object({ folder: string, text: { ...string, maxLength: 64000 }, attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: string }) } }),
+        ...object({ folder: string, thread: { enum: ["main", "review2", "review3"] }, text: { ...string, maxLength: 64000 }, attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: string }) } }),
         required: ["folder", "text"],
       }),
       responses,
@@ -208,11 +209,15 @@ const paths = {
     post: {
       operationId: "startJob",
       description:
-        "Accepted jobs survive network disconnects. Reusing request_id returns the same job. Only one running job per project.",
+        "Accepted jobs survive network disconnects. Reusing request_id returns the same job. One job may run per project conversation. With agent supplied, main runs one selected agent; optional broadcast_agents sends the same task to two or three distinct agents in separate bounded copies and the main agent integrates validated results. Without agent, main retains the legacy configured workflow for older clients. Secondary threads run one agent in a separate bounded copy, may overlap main and receive bounded recent text from other conversations. Copies are not security isolation; the selected permission policy remains in effect.",
       requestBody: body({
         ...object({
           request: { ...string, minLength: 1, maxLength: 64000 },
           request_id: { ...string, minLength: 1, maxLength: 128 },
+          thread: { enum: ["main", "review2", "review3"] },
+          agent: { ...string, description: "Selected CLI or profile. Required for secondary threads and for the single-mode desktop main thread." },
+          broadcast_agents: { type: "array", minItems: 2, maxItems: 3, uniqueItems: true, items: agent, description: "Optional main-thread same-task participants, first item being the main agent. Each receives a separate bounded working copy; the main agent integrates." },
+          broadcast_threads: { type: "array", maxItems: 2, uniqueItems: true, items: { enum: ["review2", "review3"] }, description: "Secondary pane threads for broadcast_agents after the main agent, in matching order. Omitted values use review2 then review3 for older clients." },
           attachments: { type: "array", maxItems: 20, items: object({ path: string, fingerprint: { type: ["string", "null"] } }) },
           evidence_mode: { enum: ["compact", "repeat"], description: "Desktop A/B evidence transfer mode. Defaults to compact; repeat resends the bounded change excerpt to discussion participants." },
           fresh_context: { type: "boolean", description: "Opt-in A/B run without earlier project conversation in model prompts. Defaults to false." },
@@ -222,7 +227,7 @@ const paths = {
       responses: {
         ...responses,
         409: {
-          description: "A different job is already running for this project",
+          description: "A different job is already running in this conversation",
         },
       },
     },

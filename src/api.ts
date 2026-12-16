@@ -91,7 +91,7 @@ export async function api<T>(
     throw Error(data.error || `Request failed (${response.status})`);
   return data as T;
 }
-export function persistDraft(folder: string, text: string, attachments: { path: string; fingerprint: string }[] = []) {
+export function persistDraft(folder: string, text: string, attachments: { path: string; fingerprint: string }[] = [], thread = "main") {
   if (!runtime || !folder) return Promise.resolve();
   return fetch(runtime.url + "/v1/draft", {
     method: "PUT",
@@ -99,7 +99,7 @@ export function persistDraft(folder: string, text: string, attachments: { path: 
       Authorization: "Bearer " + runtime.token,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ folder, text, attachments }),
+    body: JSON.stringify({ folder, thread, text, attachments }),
     keepalive: true,
   }).then(async (response) => {
     if (!response.ok) {

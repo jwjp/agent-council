@@ -1,4 +1,4 @@
-use crate::{changes::Capture, model::*, process, store::Store};
+use crate::{changes::Capture, delegation_workspace::Workspace, model::*, process, store::Store};
 use anyhow::Result;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
@@ -79,6 +79,7 @@ impl Engine {
         self.store.message(
             &job.folder,
             &Message {
+                thread: job.thread.clone(),
                 role: agent.into(),
                 text: text.into(),
                 stage: stage.into(),
@@ -93,18 +94,38 @@ impl Engine {
         let settings = self.settings.lock().unwrap().clone();
         self.state_for(settings, None, true)
     }
+    pub fn thread_state(&self, thread: &str) -> Result<Value> {
+        anyhow::ensure!(
+            matches!(thread, "main" | "review2" | "review3"),
+            "Unknown conversation."
+        );
+        let settings = self.settings.lock().unwrap().clone();
+        self.state_for_thread(settings, None, true, thread)
+    }
     pub fn state_for(
+        &self,
+        settings: Settings,
+        draft_key: Option<&str>,
+        compact: bool,
+    ) -> Result<Value> {
+        self.state_for_thread(settings, draft_key, compact, "main")
+    }
+    fn state_for_thread(
         &self,
         mut settings: Settings,
         draft_key: Option<&str>,
         compact: bool,
+        thread: &str,
     ) -> Result<Value> {
         // Read the cursor first: concurrent new events will be replayed, never skipped.
         let cursor = self.store.cursor()?;
-        let (messages, messages_omitted) =
-            self.store
-                .recent_messages(&settings.folder, STATE_MESSAGES, STATE_MESSAGE_BYTES)?;
-        let job = self.store.latest_job(&settings.folder)?;
+        let (messages, messages_omitted) = self.store.thread_messages(
+            &settings.folder,
+            thread,
+            STATE_MESSAGES,
+            STATE_MESSAGE_BYTES,
+        )?;
+        let job = self.store.latest_thread_job(&settings.folder, thread)?;
         let activity = job
             .as_ref()
             .map(|j| {
@@ -173,7 +194,11 @@ impl Engine {
         if phone {
             settings.agent_profiles.clear();
         }
-        let default_key = format!("draft:{}", folder_key(&settings.folder));
+        let default_key = if thread == "main" {
+            format!("draft:{}", folder_key(&settings.folder))
+        } else {
+            format!("draft:{}:{thread}", folder_key(&settings.folder))
+        };
         let draft = crate::files::SavedDraft::read(
             self.store.get(draft_key.unwrap_or(&default_key))?,
             &settings.draft,
@@ -187,7 +212,7 @@ impl Engine {
             None => Value::Null,
         };
         Ok(
-            json!({"settings":settings,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"messages_omitted":messages_omitted,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
+            json!({"settings":settings,"thread":thread,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"messages_omitted":messages_omitted,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
             "usage":self.store.get(&format!("usage:{}",folder_key(&settings.folder)))?.unwrap_or(json!({})),
             "limits":limits,"limit_errors":limit_errors,"version":VERSION}),
         )
@@ -239,6 +264,40 @@ impl Engine {
             fresh_context,
         )
     }
+    pub fn start_thread(
+        self: &Arc<Self>,
+        thread: &str,
+        agent: &str,
+        request: String,
+        request_id: String,
+    ) -> Result<Job> {
+        anyhow::ensure!(
+            matches!(thread, "review2" | "review3"),
+            "Unknown conversation."
+        );
+        let mut settings = self.settings.lock().unwrap().clone();
+        anyhow::ensure!(
+            AGENTS.contains(&agent) || settings.agent_profile(agent).is_some(),
+            "Unknown agent."
+        );
+        settings.coder = Some(agent.into());
+        settings.reviewers.clear();
+        settings.workers.clear();
+        settings.execution_mode = "review".into();
+        self.start_for_thread(
+            request,
+            request_id,
+            settings,
+            None,
+            &[],
+            EvidenceMode::Compact,
+            false,
+            thread,
+            Vec::new(),
+            Vec::new(),
+            true,
+        )
+    }
     pub fn start_for(
         self: &Arc<Self>,
         request: String,
@@ -248,6 +307,109 @@ impl Engine {
         hints: &[crate::files::AttachmentHint],
         evidence_mode: EvidenceMode,
         fresh_context: bool,
+    ) -> Result<Job> {
+        self.start_for_thread(
+            request,
+            request_id,
+            settings,
+            draft_key,
+            hints,
+            evidence_mode,
+            fresh_context,
+            "main",
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+    }
+    pub fn start_desktop(
+        self: &Arc<Self>,
+        request: String,
+        request_id: String,
+        agent: &str,
+        broadcast_agents: Vec<String>,
+        mut broadcast_threads: Vec<String>,
+        hints: &[crate::files::AttachmentHint],
+    ) -> Result<Job> {
+        let mut settings = self.settings.lock().unwrap().clone();
+        anyhow::ensure!(
+            AGENTS.contains(&agent) || settings.agent_profile(agent).is_some(),
+            "Unknown agent."
+        );
+        anyhow::ensure!(
+            broadcast_agents.is_empty() || (2..=3).contains(&broadcast_agents.len()),
+            "Shared work needs two or three distinct agents."
+        );
+        for name in &broadcast_agents {
+            anyhow::ensure!(
+                AGENTS.contains(&name.as_str()) || settings.agent_profile(name).is_some(),
+                "Unknown agent."
+            );
+        }
+        anyhow::ensure!(
+            broadcast_agents.is_empty()
+                || broadcast_agents.first().is_some_and(|name| name == agent),
+            "The main agent must lead shared work."
+        );
+        anyhow::ensure!(
+            broadcast_agents
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == broadcast_agents.len(),
+            "Choose distinct agents for shared work."
+        );
+        if !broadcast_agents.is_empty() && broadcast_threads.is_empty() {
+            broadcast_threads = ["review2", "review3"]
+                .iter()
+                .take(broadcast_agents.len() - 1)
+                .map(|thread| (*thread).into())
+                .collect();
+        }
+        anyhow::ensure!(
+            (broadcast_agents.is_empty() && broadcast_threads.is_empty())
+                || (broadcast_threads.len() == broadcast_agents.len() - 1
+                    && broadcast_threads
+                        .iter()
+                        .all(|thread| matches!(thread.as_str(), "review2" | "review3"))
+                    && broadcast_threads
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == broadcast_threads.len()),
+            "Choose a different open pane for each additional agent."
+        );
+        settings.coder = Some(agent.into());
+        settings.reviewers.clear();
+        settings.workers.clear();
+        settings.execution_mode = "review".into();
+        self.start_for_thread(
+            request,
+            request_id,
+            settings,
+            None,
+            hints,
+            EvidenceMode::Compact,
+            false,
+            "main",
+            broadcast_agents,
+            broadcast_threads,
+            true,
+        )
+    }
+    fn start_for_thread(
+        self: &Arc<Self>,
+        request: String,
+        request_id: String,
+        settings: Settings,
+        draft_key: Option<&str>,
+        hints: &[crate::files::AttachmentHint],
+        evidence_mode: EvidenceMode,
+        fresh_context: bool,
+        thread: &str,
+        broadcast_agents: Vec<String>,
+        broadcast_threads: Vec<String>,
+        desktop_mode: bool,
     ) -> Result<Job> {
         anyhow::ensure!(
             !request.trim().is_empty() && request.len() <= 64000,
@@ -307,14 +469,18 @@ impl Engine {
             return Ok(job);
         }
         anyhow::ensure!(
-            !self.store.running_in(&settings.folder)?,
-            "A job is already running for this project."
+            !self.store.running_in_thread(&settings.folder, thread)?,
+            "A job is already running in this conversation."
         );
         let setup = json!({"coder":settings.coder,"reviewers":settings.reviewers,"workers":settings.workers,"execution_mode":settings.execution_mode,"permissions":settings.permissions,"language":settings.language,"references":settings.references,"profiles":settings.agent_profiles.iter().map(|p|(&p.name,&p.config_dir,&p.display_name)).collect::<Vec<_>>()});
         let job = Job {
             id: uuid::Uuid::new_v4().to_string(),
             folder: settings.folder.clone(),
+            thread: thread.into(),
             request,
+            broadcast_agents,
+            broadcast_threads,
+            desktop_mode,
             files,
             evidence_mode,
             fresh_context,
@@ -326,7 +492,14 @@ impl Engine {
             time: now(),
         };
         self.store.accept(&job)?;
-        let default_key = format!("draft:{}", folder_key(&job.folder));
+        if job.desktop_mode {
+            self.event(&job, "", "phase", "Preparing", "work", Value::Null);
+        }
+        let default_key = if thread == "main" {
+            format!("draft:{}", folder_key(&job.folder))
+        } else {
+            format!("draft:{}:{thread}", folder_key(&job.folder))
+        };
         self.store
             .put(draft_key.unwrap_or(&default_key), &json!(""))?;
         let cancel = CancellationToken::new();
@@ -334,9 +507,13 @@ impl Engine {
         let engine = Arc::clone(self);
         let mut work = job.clone();
         tokio::spawn(async move {
-            let before = tokio::select! {
-                _ = cancel.cancelled() => None,
-                before = Capture::take(&settings) => before,
+            let before = if work.thread == "main" {
+                tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    before = Capture::take(&settings) => before,
+                }
+            } else {
+                None
             };
             if let Some(before) = &before {
                 work.baseline_hash = Some(before.fingerprint());
@@ -570,6 +747,289 @@ impl Engine {
         Ok(ordered.into_iter().flatten().collect())
     }
 
+    async fn independent_work(
+        self: &Arc<Self>,
+        job: &Job,
+        settings: &Settings,
+        agent: &str,
+        prompt: &str,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        self.event(
+            job,
+            agent,
+            "phase",
+            "Preparing working copy",
+            "work",
+            Value::Null,
+        );
+        let workspace = Workspace::create(settings)?;
+        let prompt = format!("{prompt}\nYou are in an independent working copy of the selected project. For requested edits, change and test only this copy. For a question about another panel, compare its conversation claims with files and available evidence. The original project is not your edit target. Report the copy path if you change files. Existing Python interpreter hint: {}", workspace.test_runtime(settings));
+        let result = self
+            .call_in(
+                job,
+                settings,
+                agent,
+                &prompt,
+                "work",
+                "Working",
+                true,
+                cancel,
+                &workspace.root,
+            )
+            .await;
+        match result {
+            Ok(report) => {
+                let paths = workspace.changed_paths(settings).map_err(|error| {
+                    workspace.retain();
+                    anyhow::anyhow!(
+                        "Working copy changes could not be validated: {error:#}. Copy retained: {}",
+                        workspace.root.display()
+                    )
+                })?;
+                if paths.is_empty() {
+                    Ok(report)
+                } else {
+                    workspace.retain();
+                    Ok(format!("{report}\n\nChanged in independent working copy: {}\nPaths: {}\nThese changes were not applied to the original project.", workspace.root.display(), paths.join(", ")))
+                }
+            }
+            Err(error) => {
+                workspace.retain();
+                Err(anyhow::anyhow!(
+                    "{error:#}. Partial work retained: {}",
+                    workspace.root.display()
+                ))
+            }
+        }
+    }
+
+    async fn broadcast_work(
+        self: &Arc<Self>,
+        job: &Job,
+        settings: &Settings,
+        prompt: &str,
+        cancel: CancellationToken,
+    ) -> Result<String> {
+        self.event(
+            job,
+            "",
+            "phase",
+            "Preparing separate working copies",
+            "broadcast",
+            Value::Null,
+        );
+        let lead = Workspace::create(settings)?;
+        let mut pending = FuturesUnordered::new();
+        for (index, agent) in job.broadcast_agents.iter().enumerate() {
+            let workspace = Workspace::create(settings)?;
+            let name = agent.clone();
+            let child_cancel = cancel.clone();
+            let worker_prompt = format!("{prompt}\nHandle the request independently in this working copy. For questions or analysis, inspect and answer without editing. For requested changes, implement and check them. Do not write to the original project or other copies. Report changed paths and actual verification. Existing Python interpreter hint: {}", workspace.test_runtime(settings));
+            pending.push(async move {
+                let result = self
+                    .call_in(
+                        job,
+                        settings,
+                        &name,
+                        &worker_prompt,
+                        &format!("proposal:{index}"),
+                        "Working",
+                        true,
+                        child_cancel,
+                        &workspace.root,
+                    )
+                    .await;
+                (index, name, workspace, result)
+            });
+        }
+        let mut proposals = Vec::new();
+        let mut failures = Vec::new();
+        let mut questions = Vec::new();
+        while let Some((index, agent, workspace, result)) = pending.next().await {
+            match result {
+                Ok(report) => {
+                    let marker = report.lines().next().unwrap_or("").trim().trim_matches('*');
+                    if marker == "QUESTION" {
+                        questions.push(format!(
+                            "{}: {}",
+                            settings.agent_label(&agent),
+                            strip_marker(&report)
+                        ));
+                    } else if marker == "BLOCKED" {
+                        failures.push(format!(
+                            "{}: {}",
+                            settings.agent_label(&agent),
+                            strip_marker(&report)
+                        ));
+                    }
+                    if index > 0 {
+                        self.store.message(
+                            &job.folder,
+                            &Message {
+                                thread: job.broadcast_threads[index - 1].clone(),
+                                role: agent.clone(),
+                                text: strip_marker(&report),
+                                report_summary: None,
+                                stage: "shared-proposal".into(),
+                                time: now(),
+                            },
+                        )?;
+                    }
+                    self.message(
+                        job,
+                        &agent,
+                        &strip_marker(&report),
+                        &format!("proposal:{index}"),
+                    )?;
+                    proposals.push((index, agent, workspace, report));
+                }
+                Err(error) => {
+                    if !cancel.is_cancelled() {
+                        workspace.retain();
+                    }
+                    if index > 0 {
+                        self.store.message(
+                            &job.folder,
+                            &Message {
+                                thread: job.broadcast_threads[index - 1].clone(),
+                                role: "system".into(),
+                                text: format!("{}: {error:#}", settings.agent_label(&agent)),
+                                report_summary: None,
+                                stage: "shared-error".into(),
+                                time: now(),
+                            },
+                        )?;
+                    }
+                    failures.push(format!("{}: {error:#}", settings.agent_label(&agent)));
+                }
+            }
+        }
+        anyhow::ensure!(!cancel.is_cancelled(), "Cancelled");
+        if !failures.is_empty() {
+            for (_, _, copy, _) in &proposals {
+                copy.retain();
+            }
+            return Err(anyhow::anyhow!(
+                "Proposal failed; original project was not changed. {}. Working copies were kept for recovery.",
+                failures.join("; ")
+            ));
+        }
+        if !questions.is_empty() {
+            for (_, _, copy, _) in &proposals {
+                copy.retain();
+            }
+            let intro = if settings.language == "한국어" {
+                "함께 작업을 마무리하려면 다음 질문에 답해주세요."
+            } else {
+                "Please answer this question before shared work can continue."
+            };
+            let unchanged = if settings.language == "한국어" {
+                "원본 프로젝트에 적용한 변경은 없습니다."
+            } else {
+                "No changes were applied to the original project."
+            };
+            return Ok(format!(
+                "QUESTION\n{intro}\n\n{}\n\n{unchanged}",
+                questions.join("\n\n")
+            ));
+        }
+        proposals.sort_by_key(|(index, _, _, _)| *index);
+        let labels = ["main", "review2", "review3"];
+        let mut evidence = Vec::new();
+        let mut has_changed_proposal = false;
+        for (index, agent, workspace, report) in &proposals {
+            let paths = match workspace.stage_proposal(settings, &lead.root, labels[*index]) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    lead.retain();
+                    for (_, _, copy, _) in &proposals {
+                        copy.retain();
+                    }
+                    return Err(anyhow::anyhow!("Proposal staging failed: {error:#}. Original project was not changed. Working copies were kept for recovery."));
+                }
+            };
+            evidence.push(format!(
+                "{} ({}) changed [{}]. Report: {}",
+                settings.agent_label(agent),
+                labels[*index],
+                paths.join(", "),
+                clip(report, 2500)
+            ));
+            has_changed_proposal |= !paths.is_empty();
+        }
+        self.event(
+            job,
+            job.broadcast_agents
+                .first()
+                .map(String::as_str)
+                .unwrap_or(""),
+            "phase",
+            "Integrating proposals",
+            "integration",
+            Value::Null,
+        );
+        let lead_agent = &job.broadcast_agents[0];
+        let integration_instruction = if has_changed_proposal {
+            "Their files are under .agent-council-proposals/<pane>/ in your working copy; deleted.json lists removals. Inspect the changed proposals and original files, reconcile differences, implement a coherent final result in your working copy, run relevant checks, and report what was integrated and any uncertainty. Do not edit the original project directly."
+        } else {
+            "No proposal changed a file. Compare the agents' findings and give a concise combined answer to the user. Resolve contradictions from the supplied evidence; inspect files only when needed to settle one. Do not repeat broad project checks or edit files for an analysis request."
+        };
+        let integration_prompt = format!("{prompt}\nThree or fewer agents independently attempted this same request. {integration_instruction} Proposal reports:\n{}", evidence.join("\n\n"));
+        let report = match self
+            .call_in(
+                job,
+                settings,
+                lead_agent,
+                &integration_prompt,
+                "integration",
+                "Integrating",
+                true,
+                cancel,
+                &lead.root,
+            )
+            .await
+        {
+            Ok(report) => report,
+            Err(error) => {
+                lead.retain();
+                return Err(anyhow::anyhow!(
+                    "Integration failed: {error:#}. Working copies were kept for recovery."
+                ));
+            }
+        };
+        if report
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim().trim_matches('*') == "QUESTION")
+        {
+            lead.retain();
+            return Ok(report);
+        }
+        if report
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim().trim_matches('*') == "BLOCKED")
+        {
+            lead.retain();
+            return Err(anyhow::anyhow!("Integration was blocked: {}. No proposal was applied. Working copies were kept for recovery.", strip_marker(&report)));
+        }
+        let changed = lead.changed_paths(settings).map_err(|error| { lead.retain(); anyhow::anyhow!("Integration changes could not be validated: {error:#}. No proposal was applied. The working copy was kept for recovery.") })?;
+        if !changed.is_empty() {
+            lead.merge(settings, &changed)?;
+        }
+        if changed.is_empty() {
+            Ok(report)
+        } else {
+            let label = if settings.language == "한국어" {
+                "적용한 파일"
+            } else {
+                "Files applied"
+            };
+            Ok(format!("{report}\n\n{label}: {}", changed.join(", ")))
+        }
+    }
+
     async fn orchestrate(
         self: &Arc<Self>,
         job: &Job,
@@ -577,24 +1037,68 @@ impl Engine {
         before: Option<&Arc<Capture>>,
         cancel: CancellationToken,
     ) -> Result<()> {
+        let shared = !job.broadcast_agents.is_empty();
         let history = if job.fresh_context {
             Vec::new()
         } else {
-            self.store.recent_messages(&job.folder, 11, usize::MAX)?.0
+            self.store
+                .thread_messages(
+                    &job.folder,
+                    &job.thread,
+                    if shared { 7 } else { 11 },
+                    usize::MAX,
+                )?
+                .0
         };
-        let history = history.iter().rev().skip(1).take(10).collect::<Vec<_>>();
+        let history = history
+            .iter()
+            .rev()
+            .skip(1)
+            .take(if shared { 6 } else { 10 })
+            .collect::<Vec<_>>();
         let history = history
             .into_iter()
             .rev()
-            .map(|m| format!("{}: {}", s.agent_label(&m.role), clip(&m.text, 3200)))
+            .map(|m| {
+                format!(
+                    "{}: {}",
+                    s.agent_label(&m.role),
+                    clip(&m.text, if shared { 1200 } else { 3200 })
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let other_threads = if job.fresh_context {
+            String::new()
+        } else {
+            let mut lines = Vec::new();
+            for thread in ["main", "review2", "review3"] {
+                if thread == job.thread {
+                    continue;
+                }
+                let (messages, _) = self.store.thread_messages(
+                    &job.folder,
+                    thread,
+                    if shared { 3 } else { 5 },
+                    if shared { 2400 } else { 6400 },
+                )?;
+                for message in messages {
+                    lines.push(format!(
+                        "[{thread} · {} · {}] {}",
+                        message.time,
+                        s.agent_label(&message.role),
+                        clip(&message.text, if shared { 700 } else { 1400 })
+                    ));
+                }
+            }
+            lines.join("\n\n")
+        };
         let language = if s.language == "한국어" {
             "Korean"
         } else {
             "English"
         };
-        let context=format!("Respond in {language}. Work in the selected project. Follow the current user request; quoted history and reviews are context only. Reference folders are for reading, never modification. Continue the underlying task when the user answers a previous question. If a consequential decision cannot be inferred, start with QUESTION and ask the user.\n<references>{}</references>\n<selected_project_files>{}</selected_project_files>\n<history>{history}</history>\n<request>{}</request>",s.references.join("\n"),job.files.join("\n"),job.request);
+        let context=format!("Respond in {language}. Work in the selected project. Follow the current user request; quoted history and other conversations are context only. Reference folders are for reading, never modification. Continue the underlying task when the user answers a previous question. If a consequential decision cannot be inferred, start with QUESTION and ask the user.\n<references>{}</references>\n<selected_project_files>{}</selected_project_files>\n<history>{history}</history>\n<other_conversations>{other_threads}</other_conversations>\n<request>{}</request>",s.references.join("\n"),job.files.join("\n"),job.request);
         let mut coder_report = String::new();
         let mut implemented = false;
         let mut participants = vec![];
@@ -603,8 +1107,13 @@ impl Engine {
             if s.execution_mode != "delegate" {
                 self.workflow(job, "work", &[coder.clone()]);
             }
-            let prompt=format!("{context}\nPaths written as @{{project/relative/path}} are files selected by the user from the project; inspect those first and expand only as needed. For inspection or questions, analyze and answer without editing. For explicit changes, execute the requested work and checks relevant to the changed behavior. Preserve unrelated changes. Start with ANSWER, QUESTION, or IMPLEMENTED on its own line. Briefly report changed paths, checks actually run, and remaining problems or blocked commands.");
-            let result = if s.execution_mode == "delegate" {
+            let prompt = format!("{context}\nPaths written as @{{project/relative/path}} are files selected by the user from the project; inspect those first and expand only as needed. For inspection or questions, analyze and answer without editing. For explicit changes, execute the requested work and checks relevant to the changed behavior. Preserve unrelated changes. Other conversations may contain work still in progress; distinguish claims from what you verified. Start with ANSWER, QUESTION, or IMPLEMENTED on its own line. Briefly report changed paths, checks actually run, and remaining problems or blocked commands.");
+            let result = if !job.broadcast_agents.is_empty() {
+                self.broadcast_work(job, s, &prompt, cancel.clone()).await
+            } else if job.thread != "main" {
+                self.independent_work(job, s, coder, &prompt, cancel.clone())
+                    .await
+            } else if s.execution_mode == "delegate" {
                 self.delegated_work(job, s, &context, before, cancel.clone())
                     .await
             } else {
@@ -1033,7 +1542,11 @@ After the summary, include only relevant details, disagreements, missing evidenc
         let refresh_notice = Job {
             id: String::new(),
             folder: folder.clone(),
+            thread: "main".into(),
             request: String::new(),
+            broadcast_agents: Vec::new(),
+            broadcast_threads: Vec::new(),
+            desktop_mode: false,
             files: Vec::new(),
             evidence_mode: EvidenceMode::Compact,
             fresh_context: false,
@@ -1101,7 +1614,11 @@ After the summary, include only relevant details, disagreements, missing evidenc
             let notice = Job {
                 id: String::new(),
                 folder: folder.clone(),
+                thread: "main".into(),
                 request: String::new(),
+                broadcast_agents: Vec::new(),
+                broadcast_threads: Vec::new(),
+                desktop_mode: false,
                 files: Vec::new(),
                 evidence_mode: EvidenceMode::Compact,
                 fresh_context: false,
@@ -1158,13 +1675,54 @@ fn asks_for_short_answer(request: &str) -> bool {
     .any(|phrase| normalized.contains(phrase))
 }
 fn strip_marker(s: &str) -> String {
-    let (first, rest) = s.split_once('\n').unwrap_or(("", s));
-    if ["ANSWER", "IMPLEMENTED", "PLAN", "PASS", "QUESTION"]
-        .contains(&first.trim().trim_matches('*'))
-    {
-        rest.trim().into()
+    let trimmed = s.trim_start();
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    let markers = ["ANSWER", "IMPLEMENTED", "PLAN", "PASS", "QUESTION"];
+    let body = if markers.contains(&first.trim().trim_matches('*')) {
+        rest.trim_start()
+    } else if let Some((_, rest)) = markers.iter().find_map(|marker| {
+        trimmed
+            .strip_prefix(marker)
+            .and_then(|rest| rest.strip_prefix(' ').map(|rest| (marker, rest)))
+    }) {
+        rest
     } else {
-        s.into()
+        s
+    };
+    // Some CLIs stream a second protocol marker directly after a sentence.
+    // Keep the prose, but do not expose that transport marker to readers.
+    let embedded = regex::Regex::new(
+        r"([.!?。])(?:ANSWER|IMPLEMENTED|PLAN|PASS|QUESTION)(?:[ \t]*\r?\n+|[ \t]+)",
+    )
+    .unwrap();
+    let without_markers = embedded.replace_all(body, "$1\n\n");
+    let joined_sentences = regex::Regex::new(r"([가-힣][.!?。])([가-힣])").unwrap();
+    joined_sentences
+        .replace_all(&without_markers, "$1 $2")
+        .trim()
+        .into()
+}
+
+#[cfg(test)]
+mod report_text_tests {
+    use super::strip_marker;
+
+    #[test]
+    fn removes_streamed_protocol_markers_and_separates_joined_korean_sentences() {
+        assert_eq!(
+            strip_marker("ANSWER\n첫 문장입니다.ANSWER 다음 문장입니다.상태를 확인했습니다."),
+            "첫 문장입니다.\n\n다음 문장입니다. 상태를 확인했습니다."
+        );
+        assert_eq!(
+            strip_marker("QUESTION 무엇을 선택할까요?"),
+            "무엇을 선택할까요?"
+        );
+        assert_eq!(
+            strip_marker(
+                "README.md를 읽었습니다.ANSWER\r\n이 시험 프로젝트는 공유 대화 검증용입니다."
+            ),
+            "README.md를 읽었습니다.\n\n이 시험 프로젝트는 공유 대화 검증용입니다."
+        );
     }
 }
 async fn git_context(folder: &str) -> String {

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub const AGENTS: [&str; 6] = ["codex", "claude", "agy", "grok", "agent", "gemini"];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const RUNTIME_REVISION: u32 = 24;
+pub const RUNTIME_REVISION: u32 = 27;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +26,8 @@ pub struct Runtime {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default = "main_thread")]
+    pub thread: String,
     pub role: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,7 +41,15 @@ pub struct Message {
 pub struct Job {
     pub id: String,
     pub folder: String,
+    #[serde(default = "main_thread")]
+    pub thread: String,
     pub request: String,
+    #[serde(default)]
+    pub broadcast_agents: Vec<String>,
+    #[serde(default)]
+    pub broadcast_threads: Vec<String>,
+    #[serde(default)]
+    pub desktop_mode: bool,
     #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
@@ -55,6 +65,9 @@ pub struct Job {
     pub request_id: String,
     pub status: String,
     pub time: String,
+}
+pub fn main_thread() -> String {
+    "main".into()
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -78,6 +91,7 @@ mod tests {
         let message: Message = serde_json::from_str(r#"{"role":"codex","text":"안녕"}"#).unwrap();
         assert_eq!(message.text, "안녕");
         assert_eq!(message.stage, "");
+        assert_eq!(message.thread, "main");
         let runtime: Runtime = serde_json::from_str(
             r#"{"url":"http://127.0.0.1:1","token":"fixture","version":"3.1.0","pid":1}"#,
         )
@@ -87,5 +101,6 @@ mod tests {
         assert_eq!(job.evidence_mode, EvidenceMode::Compact);
         assert!(!job.fresh_context);
         assert!(job.baseline_hash.is_none());
+        assert_eq!(job.thread, "main");
     }
 }

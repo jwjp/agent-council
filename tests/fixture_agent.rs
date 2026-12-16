@@ -145,6 +145,74 @@ fn main(){
   let child=std::process::Command::new(&args[0]).arg("--child").spawn().unwrap();
   fs::write("fixture-pids.txt",format!("{}\n{}",std::process::id(),child.id())).unwrap();std::thread::sleep(Duration::from_secs(90));
  }
+ if prompt.contains("<request>PARALLEL_CONTEXT</request>") {
+  assert!(prompt.contains("<other_conversations>") && prompt.contains("Fixture result"), "Parallel conversations must receive the latest main answer");
+  assert!(prompt.contains("Other conversations may contain work still in progress"), "Parallel questions must retain cross-pane context");
+  respond(&name, "ANSWER\nThe main answer was available for independent inspection.");return;
+ }
+ if name == "codex" && prompt.contains("<request>PANE_TOOL_PROGRESS</request>") {
+  use std::io::Write;
+  println!(r#"{{"type":"item.started","item":{{"type":"command_execution","command":"fixture"}}}}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(1800));
+  respond(&name, "ANSWER\nTool progress completed.");return;
+ }
+ if name == "grok" && prompt.contains("<request>PANE_STREAM_MARKDOWN</request>") {
+  use std::io::Write;
+  println!("{}", r#"{"type":"text","data":"ANSWER\n## 실시간 확인\n\n첫 문장을 살펴봤습니다. "}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(1500));
+  println!("{}", r#"{"type":"text","data":"\n\n두 번째 문단에서는 `코드`와 근거를 함께 확인했습니다. 이 답변은 실제로 도착한 내용만 보여줍니다."}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(2200));
+  println!("{}", r#"{"type":"end","usage":{"input_tokens":12,"output_tokens":24}}"#);
+  return;
+ }
+ if prompt.contains("<request>PANE_EDIT</request>") {
+  assert!(prompt.contains("independent working copy"));
+  fs::write("pane-edit.txt", format!("edited by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nEdited pane-edit.txt in my working copy.");return;
+ }
+ if prompt.contains("<request>BROADCAST_EDIT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   assert!(std::path::Path::new(".agent-council-proposals/main/broadcast-edit.txt").is_file());
+   assert!(std::path::Path::new(".agent-council-proposals/review2/broadcast-edit.txt").is_file());
+   fs::write("broadcast-edit.txt", "integrated by main").unwrap();
+   respond(&name, "IMPLEMENTED\nIntegrated separate proposals and checked broadcast-edit.txt.");return;
+  }
+  assert!(prompt.contains("Handle the request independently"));
+  fs::write("broadcast-edit.txt", format!("proposal by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nProposed broadcast-edit.txt in my own copy.");return;
+ }
+ if prompt.contains("<request>BROADCAST_ANALYZE</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   assert!(prompt.contains("No proposal changed a file"));
+   respond(&name, "ANSWER\nCombined the independent analyses without changing files.");return;
+  }
+  assert!(prompt.contains("For questions or analysis, inspect and answer without editing"));
+  if name == "codex" {
+   respond(&name, "ANSWER\nRead the project.ANSWER\nInspected the project without changing files.");return;
+  }
+  respond(&name, "ANSWER\nInspected the project without changing files.");return;
+ }
+ if prompt.contains("<request>BROADCAST_WAIT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   respond(&name, "ANSWER\nCombined the completed proposals.");return;
+  }
+  if name == "grok" { std::thread::sleep(Duration::from_millis(3000)); }
+  respond(&name, "ANSWER\nFinished the independent proposal.");return;
+ }
+ if prompt.contains("<request>BROADCAST_CONFLICT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   fs::write("broadcast-edit.txt", "main integrated proposal").unwrap();
+   respond(&name, "IMPLEMENTED\nPrepared an integrated file.");return;
+  }
+  let gate = fs::read_to_string("fixture-gate-path.txt").unwrap();
+  fs::write(std::path::Path::new(&gate).join(format!("broadcast-{name}-started.txt")), "started").unwrap();
+  for _ in 0..200 { if std::path::Path::new(&gate).join("release-broadcast.txt").exists() { break; } std::thread::sleep(Duration::from_millis(50)); }
+  fs::write("broadcast-edit.txt", format!("proposal by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nPrepared a proposal.");return;
+ }
  if prompt.contains("<request>EVIDENCE_RANGE</request>") && name=="claude" && prompt.contains("For inspection or questions") {
   fs::write("evidence-target.txt", "line one\nline two\n").unwrap();respond(&name,"IMPLEMENTED\nUpdated evidence-target.txt.");return;
  }

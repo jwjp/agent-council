@@ -1069,6 +1069,72 @@ try {
   );
   assert.ok(state.cursor >= cursor);
   assert.ok(state.messages.some((m) => m.role === "council"));
+  await request("/settings", { ...(await request("/state")).settings, coder: "claude", reviewers: [], workers: [], execution_mode: "review", permissions: "all" }, "PUT");
+  await request("/jobs", { thread: "review2", agent: "codex", request: "PANE_EDIT", request_id: randomUUID() });
+  for (let i = 0; i < 100; i++) {
+    state = await request("/state?thread=review2");
+    if (state.job?.status !== "running") break;
+    await pause(50);
+  }
+  assert.equal(state.job.status, "done");
+  assert.ok(!existsSync(join(project, "pane-edit.txt")), "Secondary panel must leave the original project untouched");
+  const paneReport = state.messages.find((message) => message.text.includes("Changed in independent working copy:"))?.text;
+  assert.ok(paneReport?.includes("pane-edit.txt"));
+  const paneCopy = paneReport.match(/Changed in independent working copy: (.+)\nPaths:/)?.[1]?.replace(/^\\\\\?\\/, "");
+  assert.ok(paneCopy?.toLowerCase().startsWith(tmpdir().toLowerCase() + "\\agent-council-task-"), paneReport);
+  assert.equal(readFileSync(join(paneCopy, "pane-edit.txt"), "utf8"), "edited by codex");
+  rmSync(paneCopy, { recursive: true, force: true });
+  await request("/jobs", { agent: "claude", broadcast_agents: ["claude", "codex"], broadcast_threads: ["review3"], request: "BROADCAST_EDIT", request_id: randomUUID() });
+  for (let i = 0; i < 150; i++) {
+    state = await request("/state");
+    if (state.job?.status !== "running") break;
+    await pause(50);
+  }
+  assert.equal(state.job.status, "done", JSON.stringify(state.activity.filter((event) => event.kind === "error")));
+  assert.deepEqual(state.job.broadcast_agents, ["claude", "codex"]);
+  assert.deepEqual(state.job.broadcast_threads, ["review3"]);
+  assert.equal(readFileSync(join(project, "broadcast-edit.txt"), "utf8"), "integrated by main");
+  assert.ok(state.activity.some((event) => event.stage === "integration"));
+  const sharedPane = await request("/state?thread=review3");
+  assert.ok(sharedPane.messages.some((message) => message.stage === "shared-request" && message.text === "BROADCAST_EDIT"));
+  assert.ok(sharedPane.messages.some((message) => message.stage === "shared-proposal" && message.role === "codex"));
+  assert.ok(!(await request("/state?thread=review2")).messages.some((message) => message.stage === "shared-request" && message.text === "BROADCAST_EDIT"));
+  await request("/jobs", { agent: "claude", broadcast_agents: ["claude", "codex"], broadcast_threads: ["review3"], request: "BROADCAST_ANALYZE", request_id: randomUUID() });
+  for (let i = 0; i < 150; i++) {
+    state = await request("/state");
+    if (state.job?.status !== "running") break;
+    await pause(50);
+  }
+  assert.equal(state.job.status, "done");
+  assert.ok(state.messages.some((message) => message.text.includes("Combined the independent analyses without changing files.")));
+  const analyzedProposal = state.messages.find((message) => message.stage === "proposal:1" && message.role === "codex" && message.text.includes("Read the project."));
+  assert.equal(analyzedProposal?.text, "Read the project.\n\nInspected the project without changing files.");
+  assert.ok((await request("/state?thread=review3")).messages.some((message) => message.stage === "shared-proposal" && message.text === analyzedProposal.text));
+  assert.ok(!state.messages.at(-1).text.includes("Integrated paths: none"));
+  writeFileSync(join(project, "fixture-gate-path.txt"), project);
+  for (const name of ["claude", "codex"]) rmSync(join(project, `broadcast-${name}-started.txt`), { force: true });
+  rmSync(join(project, "release-broadcast.txt"), { force: true });
+  await request("/jobs", { agent: "claude", broadcast_agents: ["claude", "codex"], request: "BROADCAST_CONFLICT", request_id: randomUUID() });
+  for (let i = 0; i < 100; i++) {
+    if (["claude", "codex"].every((name) => existsSync(join(project, `broadcast-${name}-started.txt`)))) break;
+    await pause(50);
+  }
+  assert.ok(["claude", "codex"].every((name) => existsSync(join(project, `broadcast-${name}-started.txt`))), "Both proposals should start before release");
+  writeFileSync(join(project, "broadcast-edit.txt"), "user changed original");
+  writeFileSync(join(project, "release-broadcast.txt"), "continue");
+  for (let i = 0; i < 150; i++) {
+    state = await request("/state");
+    if (state.job?.status !== "running") break;
+    await pause(50);
+  }
+  assert.equal(state.job.status, "failed");
+  assert.equal(readFileSync(join(project, "broadcast-edit.txt"), "utf8"), "user changed original");
+  const broadcastConflict = state.messages.find((message) => message.text.includes("Merge conflict: broadcast-edit.txt"))?.text;
+  assert.ok(broadcastConflict);
+  const retained = broadcastConflict.match(/Changes retained in local temporary copy: (.+)/)?.[1]?.trim().replace(/^\\\\\?\\/, "");
+  assert.ok(retained?.toLowerCase().startsWith(tmpdir().toLowerCase() + "\\agent-council-task-"));
+  rmSync(retained, { recursive: true, force: true });
+  console.log("PASS secondary edits remain separate and shared same-task proposals are combined by the main agent (CLI fixtures)");
   // A host stop must also close the CLI descendants, not just explicit job cancellation.
   rmSync(join(project, "fixture-pids.txt"), { force: true });
   await request("/jobs", {

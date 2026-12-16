@@ -153,8 +153,21 @@ async fn blocking_state(s: &Server) -> ApiResult {
             .map_err(anyhow::Error::from)??,
     ))
 }
-async fn snapshot(State(s): State<Server>) -> ApiResult {
-    blocking_state(&s).await
+#[derive(Deserialize)]
+struct ThreadQuery {
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
+}
+async fn snapshot(
+    State(s): State<Server>,
+    axum::extract::Query(query): axum::extract::Query<ThreadQuery>,
+) -> ApiResult {
+    let engine = s.engine.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || engine.thread_state(&query.thread))
+            .await
+            .map_err(anyhow::Error::from)??,
+    ))
 }
 async fn job_changes(
     State(s): State<Server>,
@@ -305,19 +318,31 @@ async fn maintenance(State(s): State<Server>, Json(input): Json<Maintenance>) ->
 #[derive(Deserialize)]
 struct Draft {
     folder: String,
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
     text: String,
     #[serde(default)]
     attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn draft(State(s): State<Server>, Json(draft): Json<Draft>) -> ApiResult {
+    if !matches!(draft.thread.as_str(), "main" | "review2" | "review3") {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Unknown conversation.".into(),
+        ));
+    }
     let saved = crate::files::SavedDraft {
         text: draft.text,
         attachments: draft.attachments,
     };
     saved.validate()?;
-    s.engine
-        .store
-        .put(&draft_storage_key(&draft.folder)?, &json!(saved))?;
+    let key = draft_storage_key(&draft.folder)?;
+    let key = if draft.thread == "main" {
+        key
+    } else {
+        format!("{key}:{}", draft.thread)
+    };
+    s.engine.store.put(&key, &json!(saved))?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -379,6 +404,14 @@ async fn list_files(
 struct Start {
     request: String,
     request_id: String,
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    broadcast_agents: Vec<String>,
+    #[serde(default)]
+    broadcast_threads: Vec<String>,
     #[serde(default)]
     attachments: Vec<crate::files::AttachmentHint>,
     #[serde(default)]
@@ -389,13 +422,52 @@ struct Start {
 async fn start(State(s): State<Server>, Json(input): Json<Start>) -> ApiResult {
     let engine = s.engine.clone();
     let job = tokio::task::spawn_blocking(move || {
-        engine.start(
-            input.request,
-            input.request_id,
-            &input.attachments,
-            input.evidence_mode,
-            input.fresh_context,
-        )
+        if input.thread == "main" {
+            if let Some(agent) = input.agent.as_deref() {
+                anyhow::ensure!(
+                    !input.fresh_context,
+                    "Unsupported desktop conversation option."
+                );
+                engine.start_desktop(
+                    input.request,
+                    input.request_id,
+                    agent,
+                    input.broadcast_agents,
+                    input.broadcast_threads,
+                    &input.attachments,
+                )
+            } else {
+                anyhow::ensure!(
+                    input.broadcast_agents.is_empty(),
+                    "Shared work needs a main agent."
+                );
+                anyhow::ensure!(
+                    input.broadcast_threads.is_empty(),
+                    "Shared panes need a main agent."
+                );
+                engine.start(
+                    input.request,
+                    input.request_id,
+                    &input.attachments,
+                    input.evidence_mode,
+                    input.fresh_context,
+                )
+            }
+        } else {
+            anyhow::ensure!(
+                input.attachments.is_empty()
+                    && !input.fresh_context
+                    && input.broadcast_agents.is_empty()
+                    && input.broadcast_threads.is_empty(),
+                "Unsupported parallel conversation options."
+            );
+            engine.start_thread(
+                &input.thread,
+                input.agent.as_deref().unwrap_or(""),
+                input.request,
+                input.request_id,
+            )
+        }
     })
     .await
     .map_err(anyhow::Error::from)??;

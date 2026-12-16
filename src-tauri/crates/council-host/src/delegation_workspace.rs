@@ -214,6 +214,59 @@ impl Workspace {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Enumerate only visible, scoped files changed inside this copy. The
+    /// original bytes are validated again by `merge` before publication.
+    pub(crate) fn changed_paths(&self, settings: &Settings) -> Result<Vec<String>> {
+        let after = snapshot(&self.root, &[])?;
+        let names: BTreeSet<_> = self.base.keys().chain(after.keys()).collect();
+        let changed: Vec<String> = names
+            .into_iter()
+            .filter(|path| self.base.get(*path) != after.get(*path))
+            .cloned()
+            .collect();
+        ensure!(
+            changed.len() <= 20,
+            "Working copy changed more than 20 files"
+        );
+        if !changed.is_empty() {
+            files::planned_paths(settings, &changed)?;
+        }
+        Ok(changed)
+    }
+
+    /// Stage proposal files as hidden reference context in the lead's copy.
+    /// They are excluded from its final changed-file snapshot and merge.
+    pub(crate) fn stage_proposal(
+        &self,
+        settings: &Settings,
+        lead_root: &Path,
+        label: &str,
+    ) -> Result<Vec<String>> {
+        ensure!(
+            matches!(label, "main" | "review2" | "review3"),
+            "Invalid proposal label"
+        );
+        let changed = self.changed_paths(settings)?;
+        let target_root = lead_root.join(".agent-council-proposals").join(label);
+        fs::create_dir_all(&target_root)?;
+        let mut deleted = Vec::new();
+        for relative in &changed {
+            match read(&self.root.join(relative))? {
+                Some(bytes) => {
+                    let target = target_root.join(relative);
+                    fs::create_dir_all(target.parent().context("Proposal parent")?)?;
+                    fs::write(target, bytes)?;
+                }
+                None => deleted.push(relative.clone()),
+            }
+        }
+        fs::write(
+            target_root.join("deleted.json"),
+            serde_json::to_vec(&deleted)?,
+        )?;
+        Ok(changed)
+    }
+
     fn merge_inner(&self, settings: &Settings, assigned: &[String]) -> Result<usize> {
         files::planned_paths(settings, assigned)?;
         for path in assigned {

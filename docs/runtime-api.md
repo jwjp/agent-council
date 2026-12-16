@@ -2,7 +2,7 @@
 
 The desktop shell and the background runtime use the same Rust executable. `AgentCouncil.exe --serve` starts the headless runtime. Closing a window does not stop accepted work. A single runtime owns subprocesses and SQLite state; multiple UI connections do not start duplicate jobs.
 
-The workspace also builds a GUI-independent `CouncilHost` executable using the same host library. Current revision **20** supports Claude/Codex profiles, bounded parallel delegation and opt-in evidence-transfer measurement. Login preparation remains replay-safe. Local companion management routes live under `/v1/companion`. Build commands, native data paths and remaining macOS gaps are documented in [PORTABLE_HOST.md](PORTABLE_HOST.md).
+The workspace also builds a GUI-independent `CouncilHost` executable using the same host library. Current revision **25** supports Claude/Codex profiles, bounded parallel delegation, opt-in evidence-transfer measurement and desktop conversation panes. Login preparation remains replay-safe. Local companion management routes live under `/v1/companion`. Build commands, native data paths and remaining macOS gaps are documented in [PORTABLE_HOST.md](PORTABLE_HOST.md).
 
 The runtime binds an ephemeral **127.0.0.1** port, writes its address and a random bearer credential under the user's AgentCouncil data directory, and requires that credential on every API request. The desktop bootstrap command reads these locally. Nothing is exposed to a LAN or tailnet automatically. The source companion preview adds a separate opt-in gateway with device pairing/revocation; its [contract](COMPANION_API.md) is distinct from this administrator API. Native mobile packaging and automatic Tailscale configuration are not enabled.
 
@@ -10,13 +10,13 @@ All requests and events are JSON. Routes begin `/v1`. HTTP errors return `{ "err
 
 | Method/path | Purpose |
 |---|---|
-| GET /v1/state | Settings, detected CLIs, current project's messages, job, token totals, account limits, durable event cursor |
+| GET /v1/state | Settings, detected CLIs, selected project conversation's messages and job, token totals, account limits, durable event cursor; optional `thread=main|review2|review3` defaults to `main` |
 | PUT /v1/settings | Save coder (nullable), reviewers, folder, references, language, appearance and permissions |
-| PUT /v1/draft | Save `{folder,text,attachments?}` in the app database for an absolute project path, even if the directory was removed |
+| PUT /v1/draft | Save `{folder,text,attachments?,thread?}` in the app database for an absolute project path, even if the directory was removed; thread defaults to `main` |
 | POST /v1/files/read | Read `{target}` from the selected project or references; supports local file links and line suffixes, returns `{path,name,text,line,start_line,truncated}` |
 | GET /v1/files/list | Browse project-relative `path` or recursively search `query`; returns bounded `{entries:[{path,name,directory,fingerprint}],truncated}` and omits hidden, generated, private and symbolic-link paths |
 | POST /v1/files/fingerprint | Return `{fingerprint}` for a selected project-relative `{path}`; hashes content through 16 MiB and uses metadata above that limit |
-| POST /v1/jobs | Start `{request,request_id,attachments?}`; repeat request_id returns the same accepted job |
+| POST /v1/jobs | Start `{request,request_id,attachments?,thread?,agent?}`; repeat request_id returns the same accepted job; `thread` defaults to `main`, while `review2` and `review3` require `agent` |
 | GET /v1/jobs/{id}/changes | Desktop-only, no-store response with the completed job's bounded file comparison |
 | GET /v1/jobs/{id}/efficiency | Historical job, per-agent/stage reported token and prompt-size metrics, and review-process counts |
 | GET /v1/jobs/efficiency | Latest 20 jobs in the selected project with abbreviated request, request hash, reported usage, review-process counts, changed-file count and manual assessment |
@@ -50,6 +50,12 @@ The desktop-only `GET /v1/{provider}/accounts` (provider is `claude` or `codex`)
 The local Vite development server exposes a same-origin-only `GET /__council/runtime` bridge on 127.0.0.1:1420. It starts or connects to the same Rust engine, never a mock backend. Runtime descriptors include a compatibility revision; an incompatible engine is replaced only when no work is running.
 
 Existing settings and chat JSON files are read and imported once; original files remain available. All new runtime state is stored in SQLite. Windows CLI children run under the signed-in user's account, not LocalSystem.
+
+## Desktop work panes (runtime revision 27)
+
+The desktop offers `main` plus `review2` and `review3` conversations. Each keeps an independent draft, transcript and one running job. `GET /state?thread=...` reads one conversation. `POST /jobs` with `agent` runs the selected agent in the main pane; the visible desktop no longer exposes execution modes or review teams. Older clients that omit `agent` retain the configured legacy council workflow. Each accepted desktop job emits a preparation phase immediately, followed by actual CLI phases, notes and tools; the UI labels preparation, thinking and work from these events, without displaying private model reasoning.
+
+A secondary job may answer questions or implement changes. It receives bounded recent text from other panes, including explicit answer quotes, and runs in a bounded copy of the selected project. Changed secondary copies are retained at the path reported in the answer; their changes are not applied to the original project. For a same-task request, `broadcast_agents` is a distinct two- or three-agent list starting with the main agent; `broadcast_threads` names the matching secondary panes in order. Older clients may omit `broadcast_threads`, which defaults to `review2` then `review3`. The shared request and each secondary proposal are retained in that pane's transcript. Each agent works in a separate bounded copy. The host stages changed proposal files in the main agent's copy, then asks the main agent to reconcile and check the final result. When no proposal changes a file, the main agent receives a focused synthesis request without broad repeat checks. Shared jobs use a tighter conversation-history bound than single-agent jobs; they still wait for every selected agent and a main-agent integration call. The host applies only validated changed paths and rejects intervening edits to original bytes. On worker or integration failure, no proposal is applied and copies are retained for recovery; normal user-facing answers omit temporary copy paths. These copies guide collaboration and are not security isolation; the selected CLI permission policy remains in effect. The phone companion currently uses only `main`.
 
 ## Delegation mode (runtime revision 16)
 
