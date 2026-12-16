@@ -15,26 +15,20 @@ Read-only review by Claude Code on 2026-11-06 against `cd3b6c7` (`feat/native-co
 
 | # | Risk | Location | Failure scenario | Evidence |
 |---|---|---|---|---|
-| R1 | Desktop SSE reader has no buffer cap, and a malformed frame loops forever | `src/api.ts` `subscribe` (~88-104) | A stream without a `\n\n` boundary grows memory without limit; a frame whose `data:` is not valid JSON throws, reconnects with the same cursor, receives the same frame and retries every 2 s. The companion transport already caps at 1 MB (`src/companion-transport.ts`). | Verified |
-| R2 | CLI line length is checked only after the whole line is buffered | `council-host/src/process.rs` (~525-531, `next_line`) | A CLI that emits a huge line without a newline exhausts memory before the 4 MB check runs. | Verified |
-| R3 | Accumulated CLI answers are unbounded for `agent`/`grok` | `process.rs` (~323, ~430) | Only `preview` is clipped; the full answer is kept in memory and stored in SQLite. | Reported |
 | R4 | No schema versioning, migration or retention | `council-host/src/store.rs` | Schema is `CREATE TABLE IF NOT EXISTS` only; no `user_version`, `ALTER` or `DELETE`. A future column change will not apply to existing databases, and `events` grows forever. | Verified |
 | R5 | Full history loaded on every state/start | `store.rs` `messages()`/`jobs()`; `engine.rs` `state_for`, `start`; `companion.rs` cancel | Long-lived projects make each `/state` and job start slower, and the phone snapshot can exceed the native client's 8 MB `MAX_JSON` (`council-client/src/lib.rs`). | Reported |
 | R6 | Blocking work on async paths during job start | `engine.rs` (~147-169), `process.rs` launcher probe (~168) | Job start loads all jobs synchronously and resolves the coder launcher; the generic `agent` probe can block up to 3 s with `thread::sleep`. The delegated pass reported this happens while the `active` mutex is held, and `state_for` resolves launchers for all six agents per request. Can stall tokio workers, cancel and state. | Partly verified (sync calls confirmed; lock scope reported) |
 | R7 | Prompts passed as argv for some adapters | `process.rs` (~234, ~259, ~282) | Antigravity, Grok and Cursor receive the prompt on the command line. Large requests plus history can exceed the Windows 32K command-line limit and fail to spawn. Possible: no `--` separator for prompts beginning with `-`. | Reported |
-| R8 | Usage probes are not tree-killed | `engine.rs` (~672-706) | `codex app-server` and `agy` probes are spawned without a Job Object/process group; `kill()` reaches only the direct child, so grandchildren may be left behind. | Reported |
 | R9 | Desktop `/state` responses can apply out of order | `src/App.tsx` `refresh` (~261-273) | An older refresh that resolves after a folder change restores the previous `currentFolder`, misfiltering events and saving drafts under the wrong folder until the next refresh. The companion part was addressed in `b23a3bf` with session/sequence/revision guards and a delayed-snapshot regression; this does not resolve the desktop observation. | Desktop: reported (possible); companion fix: fixture-tested |
 | R10 | Companion settings poll can overlap | `src/companion-settings.tsx` (~70) | `setInterval(refresh, 1500)` has no in-flight guard with 30 s timeouts, so requests stack when the host is slow. | Reported |
-| R11 | Windows runtime replacement race | `server.rs` (~313) | Old runtime is force-killed with `taskkill /T /F` after a `running_jobs == 0` check; a job could start in between. | Reported (possible) |
+
+R1, R2, R3, R8, R11, S1, S3 and S4 were fixed on 2026-12-16; see [PROJECT_STATUS.md](PROJECT_STATUS.md). On Windows `runtime.json` still relies on the profile folder ACL.
 
 ## Security and boundary observations
 
 | # | Observation | Location | Note | Evidence |
 |---|---|---|---|---|
-| S1 | Companion file grants are frozen at pairing time | `companion.rs` `read_file` (~676-690) | Uses `device.settings.folder/references`. Removing a reference folder on the host does not remove phone access until the device is revoked (up to the 30-day credential lifetime). Only `permissions` is capped by the host's current value. | Verified |
 | S2 | Vite dev bridge returns the bearer token to any local caller | `vite.config.ts` (~18-95) | While `npm run dev` runs, any local process can request the token from `127.0.0.1:1420`; browser cross-origin and DNS-rebinding reads appear blocked. Dev-only. | Reported |
-| S3 | Markdown links keep the real `href` | `src/markdown.tsx` | Only `onClick` is intercepted; middle/ctrl-click can follow a relative file link to the Vite server or open a webview window. | Reported (possible) |
-| S4 | Admin token comparison is not constant-time; `runtime.json` mode is restricted only on Unix | `server.rs` (~50, ~237-241) | Low risk because the listener is loopback-only and Windows relies on `%LOCALAPPDATA%` ACLs. | Reported |
 | S5 | Update digest is integrity, not authenticity | `updates.rs` (~69) | The SHA-256 comes from the same GitHub response as the asset; it detects corruption, not a compromised release. Signing remains the real fix (see [BUILD_AND_SIGNING.md](BUILD_AND_SIGNING.md)). | Reported |
 
 Checked and found sound in this pass: Markdown does not render raw HTML and blocks unsafe schemes; `files.rs` canonicalizes and checks roots (symlink-safe, with a possible canonicalize/open TOCTOU); companion cookies are HttpOnly/SameSite=Strict with exact Origin checks on mutations; desktop IME/Enter handling.
@@ -47,6 +41,5 @@ Checked and found sound in this pass: Markdown does not render raw HTML and bloc
 
 ## Suggested order (if the owner chooses to address them)
 
-1. R1 and R2 (small, testable bounds on untrusted streams).
-2. R4/R5 (schema version + retention/pagination) before any persisted shape changes.
-3. S1 and R6, then the remaining items as their areas are touched.
+1. R4/R5 (schema version + retention/pagination) before any persisted shape changes.
+2. R6, then the remaining items as their areas are touched.

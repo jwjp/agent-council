@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
@@ -496,6 +496,73 @@ impl Parsed {
     }
 }
 
+const MAX_OUTPUT: usize = 4_000_000;
+
+/// Reads lines without buffering more than the limit while waiting for a newline.
+/// Only `fill_buf` awaits, so dropping `next` in a `select!` loses no input.
+pub(crate) struct Lines<R> {
+    reader: BufReader<R>,
+    line: Vec<u8>,
+    limit: usize,
+}
+impl<R: AsyncRead + Unpin> Lines<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            line: Vec::new(),
+            limit: MAX_OUTPUT,
+        }
+    }
+    pub(crate) async fn next(&mut self) -> Result<Option<String>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            let end = available.iter().position(|byte| *byte == b'\n');
+            let used = end.map_or(available.len(), |index| index + 1);
+            anyhow::ensure!(
+                self.line.len() + used <= self.limit,
+                "CLI output line exceeded limit"
+            );
+            self.line.extend_from_slice(&available[..used]);
+            self.reader.consume(used);
+            if used == 0 && self.line.is_empty() {
+                return Ok(None);
+            }
+            if used == 0 || end.is_some() {
+                let mut line = String::from_utf8(std::mem::take(&mut self.line))?;
+                if line.ends_with('\n') {
+                    line.pop();
+                    if line.ends_with('\r') {
+                        line.pop();
+                    }
+                }
+                return Ok(Some(line));
+            }
+        }
+    }
+}
+
+/// Stops a child and everything it started when dropped. Pair with `own_group`.
+#[cfg(windows)]
+pub(crate) type TreeGuard = JobGuard;
+#[cfg(unix)]
+pub(crate) type TreeGuard = ProcessGroup;
+
+pub(crate) fn own_group(command: &mut Command) {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+pub(crate) fn guard_tree(child: &tokio::process::Child) -> Result<TreeGuard> {
+    #[cfg(windows)]
+    return JobGuard::assign(child.raw_handle().context("Process handle missing")?);
+    #[cfg(unix)]
+    return Ok(ProcessGroup(
+        child.id().context("Process ID missing")? as i32
+    ));
+}
+
 pub async fn run<F>(
     name: &str,
     profile_dir: Option<&str>,
@@ -527,13 +594,9 @@ where
     }
     command.args(args(name, prompt, implement, full));
     hidden(&mut command);
-    #[cfg(unix)]
-    command.process_group(0);
+    own_group(&mut command);
     let mut child = command.spawn()?;
-    #[cfg(windows)]
-    let _guard = JobGuard::assign(child.raw_handle().context("Process handle missing")?)?;
-    #[cfg(unix)]
-    let _guard = ProcessGroup(child.id().context("Process ID missing")? as i32);
+    let _guard = guard_tree(&child)?;
     let mut input = child.stdin.take().unwrap();
     let source = if ["codex", "claude", "gemini"].contains(&name) {
         prompt.to_owned()
@@ -545,8 +608,8 @@ where
         let _ = input.shutdown().await;
         result
     });
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut stdout = Lines::new(child.stdout.take().unwrap());
+    let mut stderr = Lines::new(child.stderr.take().unwrap());
     let mut parsed = Parsed::default();
     let mut output_open = true;
     let mut error_open = true;
@@ -563,13 +626,13 @@ where
             _=notes_tick.tick()=>{
                 if parsed.preview!=last_note&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
             },
-            line=stdout.next_line(),if output_open=>match line? {Some(line)=>{
-                anyhow::ensure!(line.len()<4_000_000,"CLI output line exceeded limit");
+            line=stdout.next(),if output_open=>match line? {Some(line)=>{
                 if let Some(tool)=parsed.line(name,&line){emit("tool",&tool,Value::Null);}
+                anyhow::ensure!(parsed.answer.len()<=MAX_OUTPUT,"CLI answer exceeded limit");
                 if let Some(limits)=parsed.limits.take(){emit("limits","",limits);}
                 if last_note.is_empty()&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
             },None=>output_open=false},
-            line=stderr.next_line(),if error_open=>match line?{Some(line)=>{parsed.error.push_str(&line);parsed.error.push('\n');if parsed.error.len()>8000{parsed.error=parsed.error.chars().rev().take(4000).collect::<String>().chars().rev().collect();}},None=>error_open=false}
+            line=stderr.next(),if error_open=>match line?{Some(line)=>{parsed.error.push_str(&line);parsed.error.push('\n');if parsed.error.len()>8000{parsed.error=parsed.error.chars().rev().take(4000).collect::<String>().chars().rev().collect();}},None=>error_open=false}
         }}
         tokio::select!{status=child.wait()=>{anyhow::ensure!(status?.success(),"{}",if parsed.error.is_empty(){"CLI exited unsuccessfully"}else{&parsed.error});},_=cancel.cancelled()=>anyhow::bail!("Cancelled"),_=&mut deadline=>anyhow::bail!("CLI timed out")};Ok(())
     }.await;
@@ -645,7 +708,7 @@ fn emit_note<F: FnMut(&str, &str, Value)>(text: &str, emit: &mut F) {
 }
 
 #[cfg(unix)]
-struct ProcessGroup(i32);
+pub(crate) struct ProcessGroup(i32);
 #[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -660,7 +723,7 @@ impl Drop for ProcessGroup {
 }
 
 #[cfg(windows)]
-struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl JobGuard {
     fn assign(process: std::os::windows::io::RawHandle) -> Result<Self> {
@@ -702,6 +765,36 @@ unsafe impl Send for JobGuard {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn output_lines_survive_interrupted_reads_and_stop_at_the_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = Lines::new(reader);
+        writer.write_all("첫 ".as_bytes()).await.unwrap();
+        // A select! branch that loses drops the read after it consumed input.
+        let interrupted = tokio::time::timeout(Duration::from_millis(20), lines.next()).await;
+        assert!(interrupted.is_err());
+        writer.write_all("줄\r\n\nlast".as_bytes()).await.unwrap();
+        drop(writer);
+        assert_eq!(lines.next().await.unwrap().as_deref(), Some("첫 줄"));
+        assert_eq!(lines.next().await.unwrap().as_deref(), Some(""));
+        assert_eq!(lines.next().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next().await.unwrap(), None);
+
+        // The writer never sends a newline and stays open.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = Lines::new(reader);
+        lines.limit = 100;
+        let endless =
+            tokio::spawn(async move { while writer.write_all(&[b'x'; 64]).await.is_ok() {} });
+        let error = tokio::time::timeout(Duration::from_secs(5), lines.next())
+            .await
+            .expect("the limit applies before a newline arrives")
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeded limit"));
+        assert!(lines.line.len() <= 100);
+        drop(lines);
+        endless.await.unwrap();
+    }
     #[test]
     fn claude_progress_uses_public_text_and_tool_start() {
         let mut parsed = Parsed::default();

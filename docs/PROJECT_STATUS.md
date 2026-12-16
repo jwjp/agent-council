@@ -1,6 +1,6 @@
 # Shared project status and handoff
 
-Last updated: 2026-12-03. Read with [AGENTS.md](../AGENTS.md); verify time-sensitive claims against source and live services. Replace stale current-state information instead of accumulating a second conversation transcript.
+Last updated: 2026-12-16. Read with [AGENTS.md](../AGENTS.md); verify time-sensitive claims against source and live services. Replace stale current-state information instead of accumulating a second conversation transcript.
 
 ## Current product
 
@@ -43,6 +43,13 @@ Last updated: 2026-12-03. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 
 ## Recent tasks — keep the latest five
 
+### 2026-12-16 — Security review follow-up
+
+- Phone access to a reference folder ends when the folder is removed on the PC. File previews refuse the app data folder as well as account folders. CLI output is bounded while it is read, and the final answer is bounded. Usage and account checks stop their whole process tree. An older engine is put in maintenance before it is replaced. The admin token is compared in constant time. The desktop event stream skips an unusable frame. Middle clicks no longer follow links in answers.
+- GitHub Actions are pinned to commits with monthly Dependabot updates, and workflows have read-only permissions by default.
+- Passed locally on Windows: 29 frontend and 50 Rust tests, the frontend build, formatting, the host boundary check, and the runtime (desktop and headless host) and companion API suites. The two Edge UI suites did not run locally because port 1420 was in use by another program; CI runs them on Windows.
+- Not changed: update authenticity (S5) needs the signing decision in [BUILD_AND_SIGNING.md](BUILD_AND_SIGNING.md). The shipped 3.2.2.0 and beta.5 builds do not contain these fixes until the next release.
+
 ### 2026-12-03 — beta.5 GitHub and Store publication
 
 - Isolated the existing work in a separate release worktree and committed source `c92b332fa37da64d79e8e494086fc51ff5624423`; tagged and published [v3.2.0-beta.5](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.5) as a prerelease. The portable ZIP and EXE were downloaded back from GitHub and matched local SHA-256 values `12402ce99054cf1adef530c32f696d8feb1a55f9bcb3ee436926908009b5cdf8` and `beffb5043dfd4102d4f63792cd063e2d80a33f189b27c7353e6bf3f76532bd15`. The EXE is unsigned.
@@ -70,10 +77,3 @@ Last updated: 2026-12-03. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 - The desktop compares the latest 20 project jobs using provider-reported input/output/cache counts, review-process and changed-file counts, with a separate manual pass/issues assessment. Missing usage remains unknown and different requests are visibly flagged. An initial reviewer may request one bounded changed-file range (up to 80 lines); the host records the request and runs one additional review call before interpreting its verdict. Runtime revision 18 activates the new host behavior.
 - Verification: 27 frontend tests and desktop/mobile builds; 44 Rust tests; isolated runtime and companion API fixtures; 35 desktop and 20 companion Edge UI checks; three packaged native mock-IPC checks; Rust formatting, host dependency boundary and `git diff --check` passed. The initial runtime fixture lacked Codex usage events and was corrected; the first desktop UI run left the comparison table open over a later click, so the test now closes it before continuing. Desktop comparison and companion dashboard screenshots were inspected.
 - No live-provider cost comparison, physical-device test, trusted signing or release. Next: compare equivalent real jobs before stating any token savings percentage.
-
-### 2026-11-26 — Removed-project draft and folder-switch recovery
-
-- Confirmed the newly selected `workspace/tests/temporary` directory exists. The preceding `/draft` call failed because it canonicalized the removed old project directory, preventing the `/settings` switch. Draft writes now keep canonical identity for existing paths and normalized absolute identity for missing paths, stored only in SQLite. They neither require nor recreate a removed project folder.
-- Snapshots expose `project_available`; the desktop explains an unavailable project, retains its draft/history, blocks new work there, and allows selecting an existing project. Successful settings changes clear the old error banner; keepalive draft errors retain the server's actual reason. Runtime revision is 17 so the corrected host can replace an idle older host.
-- Passed 26 frontend tests/build, 43 Rust tests, 34 Edge UI checks, isolated runtime/companion API suites, formatting and diff checks. The regression deletes an owned empty fixture directory, saves/updates its Korean draft, reloads, selects a valid replacement, recreates the original directory and recovers its draft. Inspected both recovery screenshots. The rebuilt standalone debug EXE also passed the no-Vite native-bootstrap gate and full runtime suite.
-- The user's running old EXE was locked, so the standalone build used the existing owned test target at `.runtime-test/claude-accounts-build/debug/AgentCouncil.exe`; the production runtime, project files and sign-ins were not stopped or edited. No live model call, native folder-picker interaction, signing or Store update. Next: close the old GUI, open this corrected EXE and select the existing project again.

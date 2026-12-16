@@ -157,7 +157,14 @@ fn grant(device: &Device) -> Value {
 }
 fn effective(device: &Device, engine: &Engine) -> Settings {
     let mut settings = device.settings.clone();
-    let current = engine.settings.lock().unwrap().permissions.clone();
+    let host = engine.settings.lock().unwrap().clone();
+    // Removing a reference folder on the PC also ends a paired phone's access to it.
+    settings.references.retain(|granted| {
+        host.references
+            .iter()
+            .any(|kept| folder_key(kept) == folder_key(granted))
+    });
+    let current = host.permissions;
     let rank = |s: &str| match s {
         "all" => 2,
         "coder" => 1,
@@ -691,12 +698,13 @@ async fn read_file(
     Json(input): Json<File>,
 ) -> Reply {
     let device = c.device(&headers)?;
+    let granted = effective(&device, &c.engine);
     let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
     profiles.extend(device.settings.agent_profiles);
     let preview = tokio::task::spawn_blocking(move || {
         crate::files::read(
-            &device.settings.folder,
-            &device.settings.references,
+            &granted.folder,
+            &granted.references,
             &profiles,
             &input.target,
         )

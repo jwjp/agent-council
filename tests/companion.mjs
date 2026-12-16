@@ -22,8 +22,10 @@ const root = mkdtempSync(join(tmpdir(), "council-companion-test-")),
   data = join(root, "data"),
   project = join(root, "project-a"),
   other = join(root, "project-b"),
+  reference = join(root, "reference"),
   bin = join(root, "bin");
-for (const p of [data, project, other, bin]) mkdirSync(p);
+for (const p of [data, project, other, reference, bin]) mkdirSync(p);
+writeFileSync(join(reference, "notes.txt"), "reference notes");
 writeFileSync(join(project, "main.rs"), "first line\n// 한글 파일 내용\n");
 writeFileSync(join(other, "secret.txt"), "OTHER_PROJECT_PRIVATE");
 writeFileSync(
@@ -32,6 +34,7 @@ writeFileSync(
     folder: project,
     coder: "claude",
     reviewers: ["codex"],
+    references: [reference],
     permissions: "all",
   }),
 );
@@ -284,6 +287,25 @@ try {
     }),
     400,
   );
+  const notes = () =>
+    p.request("/companion/v1/files/read", { target: "notes.txt" });
+  assert.equal((await json(await notes())).text, "reference notes");
+  // A project that contains the app's data folder must not expose its bearer token.
+  await local("/settings", { ...config, folder: root, references: [] }, "PUT");
+  const token = await fetch(runtime.url + "/v1/files/read", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + runtime.token,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ target: "data/runtime.json" }),
+  });
+  assert.equal(token.status, 400);
+  assert.match((await token.json()).error, /private/);
+  // Removing the reference on the PC ended the phone's access to it.
+  await json(await notes(), 400);
+  await local("/settings", { ...config, folder: other }, "PUT");
+  await json(await notes());
   const file = await json(
     await p.request("/companion/v1/files/read", { target: "main.rs:2" }),
   );

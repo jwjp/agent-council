@@ -460,21 +460,10 @@ pub fn read(
         "This file is outside the project and reference folders."
     );
     anyhow::ensure!(
-        !crate::agent_accounts::PROVIDERS
-            .into_iter()
-            .flat_map(|provider| [
-                crate::agent_accounts::managed_root(provider),
-                crate::agent_accounts::default_dir(provider),
-            ])
-            .chain(
-                profiles
-                    .iter()
-                    .map(|profile| PathBuf::from(&profile.config_dir))
-            )
-            .any(|folder| folder
-                .canonicalize()
-                .is_ok_and(|root| path.starts_with(root))),
-        "Agent account folders are private."
+        !private_dirs(profiles)
+            .iter()
+            .any(|private| path.starts_with(private)),
+        "Agent account folders are private, and so is app data."
     );
     const MAX: u64 = 512 * 1024;
     let mut bytes = Vec::new();

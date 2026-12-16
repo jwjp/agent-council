@@ -8,10 +8,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-};
+use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
 pub struct Engine {
@@ -1163,9 +1160,18 @@ fn strip_marker(s: &str) -> String {
 async fn git_context(folder: &str) -> String {
     let mut result = String::new();
     for args in [
-        vec!["--no-optional-locks", "status", "--short"],
+        // A repository's own configuration must not choose a program to run.
         vec![
             "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--short",
+        ],
+        vec![
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -1202,13 +1208,18 @@ pub(crate) async fn read_limits(
         process::configure_profile(&mut cmd, name, profile_dir);
     }
     process::hidden(&mut cmd);
+    process::own_group(&mut cmd);
     if name == "agy" {
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
-            cmd.args(["--output-format", "json", "-p", "/usage"])
-                .output(),
-        )
-        .await??;
+        let child = cmd
+            .args(["--output-format", "json", "-p", "/usage"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let _guard = process::guard_tree(&child)?;
+        let out =
+            tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
+                .await??;
         anyhow::ensure!(out.status.success(), "Antigravity usage unavailable");
         let result: Value = serde_json::from_slice(&out.stdout)?;
         anyhow::ensure!(
@@ -1222,12 +1233,13 @@ pub(crate) async fn read_limits(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn()?;
+    let _guard = process::guard_tree(&child)?;
     let result=tokio::time::timeout(std::time::Duration::from_secs(15),async {
-        let mut stdin=child.stdin.take().unwrap();let mut lines=BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut stdin=child.stdin.take().unwrap();let mut lines=process::Lines::new(child.stdout.take().unwrap());
         stdin.write_all(format!("{}\n",json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent_council","version":VERSION}}})).as_bytes()).await?;
-        while let Some(line)=lines.next_line().await? {let e:Value=serde_json::from_str(&line)?;if e["id"]==1 {anyhow::ensure!(e.get("error").is_none(),"Initialization rejected");break;}}
+        while let Some(line)=lines.next().await? {let e:Value=serde_json::from_str(&line)?;if e["id"]==1 {anyhow::ensure!(e.get("error").is_none(),"Initialization rejected");break;}}
         stdin.write_all(format!("{}\n{}\n",json!({"method":"initialized"}),json!({"id":2,"method":"account/rateLimits/read"})).as_bytes()).await?;
-        while let Some(line)=lines.next_line().await? {let Ok(e)=serde_json::from_str::<Value>(&line)else{continue;};if e["id"]==2 {anyhow::ensure!(e.get("error").is_none(),"Usage unavailable: {}",e["error"]);return Ok(e["result"].clone());}}
+        while let Some(line)=lines.next().await? {let Ok(e)=serde_json::from_str::<Value>(&line)else{continue;};if e["id"]==2 {anyhow::ensure!(e.get("error").is_none(),"Usage unavailable: {}",e["error"]);return Ok(e["result"].clone());}}
         anyhow::bail!("Codex closed the usage connection")
     }).await;
     let _ = child.kill().await;
