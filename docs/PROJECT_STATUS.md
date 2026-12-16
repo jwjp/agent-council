@@ -47,8 +47,8 @@ Last updated: 2026-12-16. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 
 - The 3.2.0 beta line was merged into `main`; new work starts from `main`.
 - State snapshots carry recent messages only, with a control for earlier ones on the desktop. Job start and state no longer read every stored job, and their blocking work runs off the async threads.
-- The database has a schema version. At startup the engine removes notes, tool steps and message copies of finished jobs beyond the latest 20 per project. Conversations, drafts, jobs, phases, reviews and usage stay.
-- Prompts beyond the command-line limit go to Grok by file and to Antigravity by stdin; Cursor reports a clear error. Checked with fixtures and, for Antigravity, the real CLI's input parser without a model call.
+- The database has a schema version. At startup the engine removes notes, tool steps and message copies of finished jobs beyond the latest 20 per project. Conversations, drafts, jobs, phases, reviews and usage stay. The first cleanup saves `council-backup.sqlite3`; if that copy fails, nothing is deleted.
+- Prompts beyond the command-line limit go to Grok by file and to Antigravity by stdin; Cursor reports a clear error. On 2026-12-16 one real 30,000-character request each reached Grok 1.0.112 and Antigravity 1.5.30 complete, in an isolated project.
 - The source uses runtime revision 21, so an installed beta.5 engine is replaced instead of reused.
 - A slow state response can no longer restore the previous project. The browser test reproduced this on the earlier code.
 - Passed locally on Windows: frontend and Rust tests, runtime and companion API suites, 39 desktop and 20 phone Edge UI checks. Not in a published build yet.
