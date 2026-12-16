@@ -115,6 +115,24 @@ export function parseFrames(buffer: string): {
   const chunks = buffer.replace(/\r\n/g, "\n").split("\n\n");
   return { frames: chunks.slice(0, -1), rest: chunks.at(-1) || "" };
 }
+// The engine writes the id line first, so an unusable frame can still be skipped.
+export function frameId(frame: string): number {
+  return Number(/^id: ?(\d+)$/m.exec(frame)?.[1] ?? 0);
+}
+export function parseActivity(frame: string): Activity | undefined {
+  const data = frame
+    .split("\n")
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trimStart())
+    .join("\n");
+  if (!data) return;
+  try {
+    return JSON.parse(data) as Activity;
+  } catch {
+    return;
+  }
+}
+const MAX_FRAME = 8 * 1024 * 1024;
 export async function subscribe(
   after: number,
   signal: AbortSignal,
@@ -143,17 +161,16 @@ export async function subscribe(
           const parsed = parseFrames(buffer);
           buffer = parsed.rest;
           for (const frame of parsed.frames) {
-            const data = frame
-              .split("\n")
-              .filter((l) => l.startsWith("data:"))
-              .map((l) => l.slice(5).trimStart())
-              .join("\n");
-            if (!data) continue;
-            const event: Activity = JSON.parse(data);
-            if (event.id > cursor) {
+            const event = parseActivity(frame);
+            if (event && event.id > cursor) {
               cursor = event.id;
               onEvent(event);
-            }
+            } else cursor = Math.max(cursor, frameId(frame));
+          }
+          if (buffer.length > MAX_FRAME) {
+            // Reconnecting at the old cursor would request the same frame forever.
+            cursor = Math.max(cursor, frameId(buffer));
+            throw Error("Event frame exceeds the size limit.");
           }
         }
       } finally {

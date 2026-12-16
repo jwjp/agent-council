@@ -42,13 +42,17 @@ impl IntoResponse for ApiError {
         (self.0, Json(json!({"error":self.1}))).into_response()
     }
 }
+fn authorized(header: Option<&HeaderValue>, token: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    header.is_some_and(|value| {
+        value
+            .as_bytes()
+            .ct_eq(format!("Bearer {token}").as_bytes())
+            .into()
+    })
+}
 async fn auth(State(s): State<Server>, req: Request, next: Next) -> Response {
-    if req
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        != Some(&format!("Bearer {}", s.token))
-    {
+    if !authorized(req.headers().get(header::AUTHORIZATION), &s.token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Authentication required"})),
@@ -516,6 +520,19 @@ pub async fn connect() -> Result<Runtime> {
             snapshot["running_jobs"].as_u64() == Some(0),
             "Finish or cancel the older app's running tasks before restarting."
         );
+        // Block new work first: a paired phone could start a job after the check above.
+        let blocked = reqwest::Client::new()
+            .post(format!("{}/v1/maintenance", runtime.url))
+            .bearer_auth(&runtime.token)
+            .json(&json!({"enabled":true}))
+            .send()
+            .await?
+            .status();
+        // Engines older than the maintenance endpoint answer 404.
+        anyhow::ensure!(
+            blocked.is_success() || blocked == reqwest::StatusCode::NOT_FOUND,
+            "Finish or cancel the older app's running tasks before restarting."
+        );
         #[cfg(windows)]
         {
             let mut stop = tokio::process::Command::new("taskkill.exe");
@@ -551,4 +568,25 @@ pub async fn connect() -> Result<Runtime> {
     anyhow::bail!(
         "The Rust runtime did not start. See the runtime log in the AgentCouncil data folder."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_exact_bearer_token_is_authorized() {
+        let check = |value: &str| authorized(Some(&HeaderValue::from_str(value).unwrap()), "abc");
+        assert!(check("Bearer abc"));
+        for wrong in [
+            "Bearer abd",
+            "Bearer ab",
+            "Bearer abcd",
+            "bearer abc",
+            "abc",
+            "",
+        ] {
+            assert!(!check(wrong), "{wrong}");
+        }
+        assert!(!authorized(None, "abc"));
+    }
 }

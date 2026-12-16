@@ -24,6 +24,8 @@ export const MarkdownContent = memo(function MarkdownContent({
           a: ({ href, children }) => (
             <a
               href={href}
+              // A middle click would otherwise follow the link past onClick.
+              onAuxClick={(e) => e.preventDefault()}
               onClick={(e) => {
                 e.preventDefault();
                 if (href) {
