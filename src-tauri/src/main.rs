@@ -1,12 +1,8 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod engine;
-mod files;
-mod model;
-mod process;
-mod quota;
-mod server;
-mod store;
-mod updates;
+#![cfg_attr(
+    any(not(debug_assertions), feature = "custom-protocol"),
+    windows_subsystem = "windows"
+)]
+use council_host::{model, platform, server, updates};
 
 #[tauri::command]
 async fn bootstrap() -> Result<server::Runtime, String> {
@@ -28,36 +24,59 @@ fn open_external(url: String) -> Result<(), String> {
     open::that(url).map_err(|e| e.to_string())
 }
 #[tauri::command]
+fn open_store_updates() -> Result<(), String> {
+    if platform::package_local_state().is_none() {
+        return Err("Microsoft Store updates require a Windows package installation.".into());
+    }
+    open::that(updates::STORE_UPDATES_URI).map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
     updates::install().await.map_err(|e| e.to_string())?;
     app.exit(0);
     Ok(())
 }
 fn main() {
-    if std::env::args().any(|a| a == "--ensure-server") {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        if runtime.block_on(server::connect()).is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
-    if std::env::args().any(|a| a == "--serve") {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        if let Err(error) = runtime.block_on(server::serve()) {
+    match council_host::run_cli_mode() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
             let _ = std::fs::write(
                 model::data_dir().join("runtime-error.log"),
                 error.to_string(),
             );
+            std::process::exit(1);
         }
-        return;
+    }
+    let mut context = tauri::generate_context!();
+    let package_webview = platform::package_local_state().map(|root| root.join("webview"));
+    let mut package_windows = Vec::new();
+    if package_webview.is_some() {
+        for config in &mut context.config_mut().app.windows {
+            if config.create {
+                package_windows.push(config.clone());
+                config.create = false;
+            }
+        }
     }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             select_folder,
             open_external,
+            open_store_updates,
             install_update
         ])
-        .run(tauri::generate_context!())
+        .setup(move |app| {
+            if let Some(directory) = &package_webview {
+                for config in &package_windows {
+                    tauri::WebviewWindowBuilder::from_config(app, config)?
+                        .data_directory(directory.clone())
+                        .build()?;
+                }
+            }
+            Ok(())
+        })
+        .run(context)
         .expect("Cannot start Agent Council");
 }

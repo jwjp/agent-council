@@ -1,0 +1,50 @@
+name: Verify Windows MSIX compatibility trial
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/msix-trial.yml
+      - scripts/build-msix-trial.ps1
+      - scripts/msix-packaging.ps1
+      - scripts/msix-trial-launcher.rs
+      - tests/msix-trial.ps1
+      - tests/fixture_agent.rs
+      - src-tauri/icons/**
+      - src-tauri/src/main.rs
+      - src-tauri/crates/council-host/src/platform.rs
+      - src-tauri/crates/council-host/src/updates.rs
+      - src/App.tsx
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - run: npm ci
+      - run: npm run tauri -- build --debug --no-bundle
+      - name: Package the current Windows debug executable
+        shell: pwsh
+        run: |
+          ./scripts/build-msix-trial.ps1 -Executable src-tauri/target/debug/AgentCouncil.exe -OutputDirectory .runtime-test/msix-ci
+      - name: Exercise installed package, host and upgrade
+        shell: pwsh
+        run: ./tests/msix-trial.ps1 -PackageDirectory .runtime-test/msix-ci
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: unsigned-msix-compatibility-trial
+          path: .runtime-test/msix-ci/*.msix
+          include-hidden-files: true
+          if-no-files-found: warn

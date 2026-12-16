@@ -45,33 +45,14 @@ dependencies = [
 
 [[package]]
 name = "agent-council"
-version = "3.1.0"
+version = "3.2.0-beta.5"
 dependencies = [
- "aes-gcm",
- "anyhow",
- "async-stream",
- "axum",
- "base64 0.22.1",
- "chrono",
- "fs2",
- "futures-util",
+ "council-host",
  "open",
- "regex",
- "reqwest",
  "rfd",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
  "tauri",
  "tauri-build",
  "tokio",
- "tokio-util",
- "tower-http",
- "urlencoding",
- "uuid",
- "which",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -342,6 +323,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -606,6 +597,61 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "council-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "council-core",
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-roots",
+]
+
+[[package]]
+name = "council-core"
+version = "3.2.0-beta.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "council-host"
+version = "3.2.0-beta.5"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "council-core",
+ "fs2",
+ "futures-util",
+ "libc",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "subtle",
+ "tokio",
+ "tokio-util",
+ "tower-http",
+ "urlencoding",
+ "uuid",
+ "which",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -3230,6 +3276,7 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3672,6 +3719,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "siphasher"
@@ -4894,6 +4950,15 @@ name = "webpki-root-certs"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
 ]
