@@ -5,7 +5,7 @@ A local workspace for coding agents and independent review. **Tauri 2 + React/Ty
 ## Install
 
 - **Microsoft Store** — [Install Agent Council for Windows 11 x64](https://apps.microsoft.com/detail/9P6TSDW87WP3). The free Store edition receives updates through Microsoft Store.
-- **Portable** — Download the [stable ZIP](https://github.com/jwjp/agent-council/releases/latest) or [3.2.0-beta.5 preview](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.5). Extract the ZIP and open `AgentCouncil.exe` or `Launch Agent Council.cmd`. Portable builds are unsigned.
+- **Portable** — Download the [stable ZIP](https://github.com/jwjp/agent-council/releases/latest) or [3.2.0-beta.6 preview](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.6). Extract the ZIP and open `AgentCouncil.exe` or `Launch Agent Council.cmd`. Portable builds are unsigned.
 
 Install at least one supported agent CLI separately, sign in under your Windows account and make sure the CLI is on PATH.
 
@@ -48,7 +48,7 @@ For the Store edition, use Microsoft Store to check for updates. For the stable 
 
 The Rust engine exposes an authenticated, versioned HTTP/SSE interface on an ephemeral **loopback-only** port. Durable event IDs support replay after a client disconnect. See [runtime protocol](docs/runtime-api.md) and the [OpenAPI contract](docs/openapi.json).
 
-The Store edition and the [**3.2.0-beta.5 Windows preview**](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.5) include **App menu → Connect a phone**. Pairing uses expiring QR invitations, host approval and revocable device access. Phones can continue an approved project's conversation, inspect per-agent results, progress, files and usage, and cancel their own requests. Full-access agents still run with host permissions. [Setup and verification limits](docs/MOBILE_COMPANION.md).
+The Store edition and the [**3.2.0-beta.6 Windows preview**](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.6) include **App menu → Connect a phone**. Pairing uses expiring QR invitations, host approval and revocable device access. Phones can continue an approved project's conversation, inspect per-agent results, progress, files and usage, and cancel their own requests. Full-access agents still run with host permissions. [Setup and verification limits](docs/MOBILE_COMPANION.md).
 
 Tailscale Serve HTTPS must be configured by the user, and a disabled tailnet may require account-owner web activation. The app does not publish any port automatically. Stable v3.1.0 has no companion UI; native mobile distribution and background push are not available. The separate [iPhone-first native shell](docs/NATIVE_COMPANION.md) has passed iOS simulator build/launch and Keychain tests; it does not change the published desktop preview.
 

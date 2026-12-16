@@ -459,7 +459,7 @@ pub async fn serve() -> Result<()> {
     tokio::spawn(companion.clone().run());
     let history = engine.clone();
     tokio::task::spawn_blocking(move || {
-        if let Err(error) = history.store.trim_progress() {
+        if let Err(error) = history.store.trim_progress(&data_dir()) {
             eprintln!("Cannot trim old progress: {error}");
         }
     });

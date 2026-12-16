@@ -11,6 +11,8 @@ const SCHEMA: i64 = 1;
 /// Finished jobs per project that keep their full progress log.
 const DETAILED_JOBS: i64 = 20;
 const IDLE_EVENTS: i64 = 5000;
+/// Copy of the database from before progress was first removed.
+const BACKUP: &str = "council-backup.sqlite3";
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
@@ -82,30 +84,56 @@ impl Store {
     }
     /// Drops progress that no view shows: notes, tool steps and message copies of
     /// older finished jobs, and old quota readings. Conversations, reports, jobs
-    /// and the token, review and phase events stay.
-    /// Deletes in small steps, so a long log cannot hold up the engine.
-    pub fn trim_progress(&self) -> Result<()> {
-        for (query, keep) in [
+    /// and the token, review and phase events stay. The first cleanup saves a copy
+    /// of the database; without that copy nothing is deleted. Deletes in small
+    /// steps, so a long log cannot hold up the engine.
+    pub fn trim_progress(&self, root: &Path) -> Result<()> {
+        for (old, keep) in [
             (
-                "DELETE FROM events WHERE id IN (SELECT id FROM events
+                "SELECT id FROM events
                     WHERE json_extract(value,'$.job') IN (SELECT id FROM (
                         SELECT id,ROW_NUMBER() OVER (PARTITION BY folder ORDER BY rowid DESC) AS age FROM jobs
                     ) WHERE age>?1)
-                    AND json_extract(value,'$.kind') IN ('note','tool','message') LIMIT 500)",
+                    AND json_extract(value,'$.kind') IN ('note','tool','message') LIMIT 500",
                 DETAILED_JOBS,
             ),
             (
-                "DELETE FROM events WHERE id IN (SELECT id FROM events
+                "SELECT id FROM events
                     WHERE json_extract(value,'$.job')=''
-                    AND id<(SELECT MAX(id) FROM events)-?1 LIMIT 500)",
+                    AND id<(SELECT MAX(id) FROM events)-?1 LIMIT 500",
                 IDLE_EVENTS,
             ),
         ] {
-            while self.0.lock().unwrap().execute(query, [keep])? > 0 {
+            let found: bool =
+                self.0
+                    .lock()
+                    .unwrap()
+                    .query_row(&format!("SELECT EXISTS({old})"), [keep], |r| r.get(0))?;
+            if !found {
+                continue;
+            }
+            self.back_up_once(root)?;
+            let delete = format!("DELETE FROM events WHERE id IN ({old})");
+            while self.0.lock().unwrap().execute(&delete, [keep])? > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         Ok(())
+    }
+    fn back_up_once(&self, root: &Path) -> Result<()> {
+        const DONE: &str = "progress-backup";
+        if self.get(DONE)?.is_some() {
+            return Ok(());
+        }
+        let partial = root.join("council-backup.partial");
+        if partial.exists() {
+            std::fs::remove_file(&partial)?;
+        }
+        // A separate connection reads a snapshot while the engine keeps working.
+        Connection::open(root.join("council.sqlite3"))?
+            .execute("VACUUM INTO ?", [partial.to_string_lossy()])?;
+        std::fs::rename(&partial, root.join(BACKUP))?;
+        self.put(DONE, &json!(now()))
     }
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         let value: Option<String> = self
@@ -488,7 +516,23 @@ mod tests {
         let cursor = store.cursor().unwrap();
         drop(store);
         let store = Store::open(&root).unwrap();
-        store.trim_progress().unwrap();
+        // Without a backup nothing is deleted.
+        std::fs::create_dir_all(root.join(BACKUP).join("in-the-way")).unwrap();
+        assert!(store.trim_progress(&root).is_err());
+        assert_eq!(store.job_events("0").unwrap().len(), 5);
+        std::fs::remove_dir_all(root.join(BACKUP)).unwrap();
+        store.trim_progress(&root).unwrap();
+        let backup = |job: &str| -> i64 {
+            Connection::open(root.join(BACKUP))
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE json_extract(value,'$.job')=?",
+                    [job],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(backup("0"), 5);
         assert_eq!(store.cursor().unwrap(), cursor);
         assert_eq!(
             store.messages("p", 100, 1 << 20).unwrap().0.len() as i64,
@@ -499,6 +543,11 @@ mod tests {
         assert_eq!(store.job_events("1").unwrap().len(), 2);
         assert_eq!(store.job_events("2").unwrap().len(), 5);
         assert!(store.job_by_request("request-0").unwrap().is_some());
+        // Later cleanups keep the first backup.
+        store.accept(&fixture_job("later", "p")).unwrap();
+        store.trim_progress(&root).unwrap();
+        assert_eq!(store.job_events("2").unwrap().len(), 2);
+        assert_eq!(backup("2"), 5);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

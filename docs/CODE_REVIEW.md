@@ -15,7 +15,7 @@ Read-only review by Claude Code on 2026-11-06 against `cd3b6c7` (`feat/native-co
 
 | # | Risk | Location | Failure scenario | Evidence |
 |---|---|---|---|---|
-| R7 | Long prompts with Cursor | `process.rs` `long_prompt_args` | Cursor Agent takes its prompt only on the command line, so a request beyond the operating-system limit fails with a clear message. Grok and Antigravity switch to a prompt file and stdin. Not exercised with a real long model request. | Verified |
+| R7 | Long prompts with Cursor | `process.rs` `long_prompt_args` | Cursor Agent takes its prompt only on the command line, so a request beyond the operating-system limit fails with a clear message. Grok and Antigravity switch to a prompt file and stdin. | Verified |
 
 R1-R6, R8-R11, S1, S3 and S4 were fixed on 2026-12-16; see [PROJECT_STATUS.md](PROJECT_STATUS.md). On Windows `runtime.json` still relies on the profile folder ACL.
 
