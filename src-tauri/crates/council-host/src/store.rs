@@ -6,10 +6,20 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
 pub struct Store(pub Mutex<Connection>);
+/// Raise this with a migration step in `open` when a stored shape changes.
+const SCHEMA: i64 = 1;
+/// Finished jobs per project that keep their full progress log.
+const DETAILED_JOBS: i64 = 20;
+const IDLE_EVENTS: i64 = 5000;
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
         let db = Connection::open(root.join("council.sqlite3"))?;
+        let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            schema <= SCHEMA,
+            "This data was saved by a newer Agent Council. Open the newer app."
+        );
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,folder TEXT NOT NULL,value TEXT NOT NULL);
@@ -17,7 +27,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,folder TEXT NOT NULL,request_id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,value TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS event_job ON events(json_extract(value,'$.job'),id);
-            CREATE INDEX IF NOT EXISTS event_companion ON events(json_extract(value,'$.job'),json_extract(value,'$.kind'),json_extract(value,'$.agent'),id);")?;
+            CREATE INDEX IF NOT EXISTS event_companion ON events(json_extract(value,'$.job'),json_extract(value,'$.kind'),json_extract(value,'$.agent'),id);
+            CREATE INDEX IF NOT EXISTS job_folder ON jobs(folder);
+            CREATE INDEX IF NOT EXISTS job_status ON jobs(status);")?;
+        db.pragma_update(None, "user_version", SCHEMA)?;
         let store = Self(Mutex::new(db));
         if store.get("settings")?.is_none() {
             let old: Value = std::fs::read(root.join("settings.json"))
@@ -61,14 +74,38 @@ impl Store {
             store.put("settings", &serde_json::to_value(&settings)?)?;
         }
         // A lost process is interrupted, never silently relaunched after a crash.
-        let mut jobs = store.jobs()?;
-        for job in &mut jobs {
-            if job.status == "running" {
-                job.status = "interrupted".into();
-                store.update_job(job)?;
-            }
+        for mut job in store.running_jobs()? {
+            job.status = "interrupted".into();
+            store.update_job(&job)?;
         }
         Ok(store)
+    }
+    /// Drops progress that no view shows: notes, tool steps and message copies of
+    /// older finished jobs, and old quota readings. Conversations, reports, jobs
+    /// and the token, review and phase events stay.
+    /// Deletes in small steps, so a long log cannot hold up the engine.
+    pub fn trim_progress(&self) -> Result<()> {
+        for (query, keep) in [
+            (
+                "DELETE FROM events WHERE id IN (SELECT id FROM events
+                    WHERE json_extract(value,'$.job') IN (SELECT id FROM (
+                        SELECT id,ROW_NUMBER() OVER (PARTITION BY folder ORDER BY rowid DESC) AS age FROM jobs
+                    ) WHERE age>?1)
+                    AND json_extract(value,'$.kind') IN ('note','tool','message') LIMIT 500)",
+                DETAILED_JOBS,
+            ),
+            (
+                "DELETE FROM events WHERE id IN (SELECT id FROM events
+                    WHERE json_extract(value,'$.job')=''
+                    AND id<(SELECT MAX(id) FROM events)-?1 LIMIT 500)",
+                IDLE_EVENTS,
+            ),
+        ] {
+            while self.0.lock().unwrap().execute(query, [keep])? > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(())
     }
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         let value: Option<String> = self
@@ -124,16 +161,37 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn messages(&self, folder: &str) -> Result<Vec<Message>> {
+    /// The latest messages in order, and how many earlier ones were left out.
+    /// At least one message is returned even when it alone exceeds `max_bytes`.
+    pub fn messages(
+        &self,
+        folder: &str,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Message>, usize)> {
         let db = self.0.lock().unwrap();
-        let mut s = db.prepare("SELECT value FROM messages WHERE folder=? ORDER BY id")?;
-        let strings = s
-            .query_map([folder_key(folder)], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        strings
-            .into_iter()
-            .map(|s| Ok(serde_json::from_str(&s)?))
-            .collect()
+        let key = folder_key(folder);
+        let total: i64 = db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder=?",
+            [&key],
+            |r| r.get(0),
+        )?;
+        let mut query =
+            db.prepare("SELECT value FROM messages WHERE folder=? ORDER BY id DESC LIMIT ?")?;
+        let mut rows = query.query(params![key, limit as i64])?;
+        let mut recent = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(0)?;
+            bytes += value.len();
+            if bytes > max_bytes && !recent.is_empty() {
+                break;
+            }
+            recent.push(serde_json::from_str(&value)?);
+        }
+        recent.reverse();
+        let earlier = (total as usize).saturating_sub(recent.len());
+        Ok((recent, earlier))
     }
     pub fn message(&self, folder: &str, message: &Message) -> Result<()> {
         self.0.lock().unwrap().execute(
@@ -176,9 +234,22 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
+    pub fn job_by_request(&self, request_id: &str) -> Result<Option<Job>> {
         let db = self.0.lock().unwrap();
-        let mut s = db.prepare("SELECT value FROM jobs ORDER BY rowid DESC")?;
+        let value: Option<String> = db
+            .query_row(
+                "SELECT value FROM jobs WHERE request_id=?",
+                [request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|text| serde_json::from_str(&text).map_err(Into::into))
+            .transpose()
+    }
+    pub fn running_jobs(&self) -> Result<Vec<Job>> {
+        let db = self.0.lock().unwrap();
+        let mut s = db.prepare("SELECT value FROM jobs WHERE status='running'")?;
         let rows = s
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -344,6 +415,108 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture_job(id: &str, folder: &str) -> Job {
+        Job {
+            id: id.into(),
+            folder: folder.into(),
+            request: format!("request {id}"),
+            files: Vec::new(),
+            evidence_mode: crate::model::EvidenceMode::Compact,
+            fresh_context: false,
+            setup_hash: String::new(),
+            baseline_hash: None,
+            baseline_skipped: None,
+            request_id: format!("request-{id}"),
+            status: "done".into(),
+            time: now(),
+        }
+    }
+    #[test]
+    fn recent_messages_are_bounded_and_report_what_is_left_out() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root).unwrap();
+        for index in 0..10 {
+            store.accept(&fixture_job(&index.to_string(), "p")).unwrap();
+        }
+        let texts = |limit, bytes| {
+            let (messages, earlier) = store.messages("p", limit, bytes).unwrap();
+            (
+                messages.into_iter().map(|m| m.text).collect::<Vec<_>>(),
+                earlier,
+            )
+        };
+        assert_eq!(
+            texts(3, 1 << 20),
+            (
+                vec!["request 7".into(), "request 8".into(), "request 9".into()],
+                7
+            )
+        );
+        assert_eq!(texts(100, 1 << 20).1, 0);
+        assert_eq!(texts(100, 1), (vec!["request 9".into()], 9));
+        assert_eq!(store.messages("other", 3, 100).unwrap().1, 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn old_progress_is_trimmed_without_losing_conversations_or_measurements() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root).unwrap();
+        let jobs = DETAILED_JOBS + 2;
+        for index in 0..jobs {
+            let job = fixture_job(&index.to_string(), "p");
+            store.accept(&job).unwrap();
+            for kind in ["note", "tool", "message", "usage", "phase"] {
+                store
+                    .event(Event {
+                        id: 0,
+                        job: job.id.clone(),
+                        folder: "p".into(),
+                        agent: "codex".into(),
+                        kind: kind.into(),
+                        text: "text".into(),
+                        stage: "work".into(),
+                        time: now(),
+                        data: json!({"input_tokens":1,"output_tokens":1}),
+                    })
+                    .unwrap();
+            }
+        }
+        // An older project with a single job is not affected by a busy one.
+        let other = fixture_job("other", "q");
+        store.accept(&other).unwrap();
+        let cursor = store.cursor().unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        store.trim_progress().unwrap();
+        assert_eq!(store.cursor().unwrap(), cursor);
+        assert_eq!(
+            store.messages("p", 100, 1 << 20).unwrap().0.len() as i64,
+            jobs
+        );
+        assert_eq!(store.job_events("0").unwrap().len(), 2);
+        assert_eq!(store.job_usage("0").unwrap()[0]["input_tokens"], 1);
+        assert_eq!(store.job_events("1").unwrap().len(), 2);
+        assert_eq!(store.job_events("2").unwrap().len(), 5);
+        assert!(store.job_by_request("request-0").unwrap().is_some());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn data_from_a_newer_app_is_left_untouched() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::open(&root).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA + 1)
+            .unwrap();
+        drop(store);
+        let error = Store::open(&root).err().unwrap().to_string();
+        assert!(error.contains("newer Agent Council"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn delegation_outcomes_survive_later_rounds_and_restart() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -538,7 +711,7 @@ mod tests {
             };
             s.accept(&job).unwrap();
             assert!(s.accept(&job).is_err());
-            assert_eq!(s.messages(&home()).unwrap().len(), 1);
+            assert_eq!(s.messages(&home(), 10, 1000).unwrap().0.len(), 1);
             s.event(Event {
                 id: 0,
                 job: "a".into(),
@@ -553,7 +726,10 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&root).unwrap();
-        assert_eq!(s.jobs().unwrap()[0].status, "interrupted");
+        assert_eq!(
+            s.job_by_request("req1").unwrap().unwrap().status,
+            "interrupted"
+        );
         assert_eq!(s.events(0).unwrap()[0].id, 1);
         assert!(s.events(1).unwrap().is_empty());
         drop(s);
@@ -581,7 +757,7 @@ mod tests {
         assert!(settings.references.is_empty());
         store.import_chat(&root, &folder).unwrap();
         store.import_chat(&root, &folder).unwrap();
-        assert_eq!(store.messages(&folder).unwrap().len(), 1);
+        assert_eq!(store.messages(&folder, 10, 1000).unwrap().0.len(), 1);
         assert_eq!(
             store
                 .get(&format!("draft:{}", folder_key(&folder)))

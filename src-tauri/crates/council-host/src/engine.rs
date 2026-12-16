@@ -11,6 +11,12 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
+pub const RECENT_MESSAGES: usize = 200;
+const MAX_MESSAGES: usize = 5000;
+// The native phone client refuses a snapshot over 8 MB.
+const PHONE_HISTORY_BYTES: usize = 3 * 1024 * 1024;
+const DESKTOP_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
 pub struct Engine {
     pub store: Store,
     pub settings: Mutex<Settings>,
@@ -80,33 +86,31 @@ impl Engine {
         self.event(job, agent, "message", text, stage, Value::Null);
         Ok(())
     }
-    pub fn state(&self) -> Result<Value> {
+    pub fn state(&self, history: usize) -> Result<Value> {
         let settings = self.settings.lock().unwrap().clone();
-        self.state_for(settings, None, true)
+        self.state_for(settings, None, history)
     }
     pub fn state_for(
         &self,
         mut settings: Settings,
         draft_key: Option<&str>,
-        compact: bool,
+        history: usize,
     ) -> Result<Value> {
         // Read the cursor first: concurrent new events will be replayed, never skipped.
         let cursor = self.store.cursor()?;
-        let messages = self.store.messages(&settings.folder)?;
-        let job = self
-            .store
-            .jobs()?
-            .into_iter()
-            .find(|j| folder_key(&j.folder) == folder_key(&settings.folder));
+        let (messages, earlier_messages) = self.store.messages(
+            &settings.folder,
+            history.clamp(1, MAX_MESSAGES),
+            if draft_key.is_some() {
+                PHONE_HISTORY_BYTES
+            } else {
+                DESKTOP_HISTORY_BYTES
+            },
+        )?;
+        let job = self.store.recent_jobs(&settings.folder, 1)?.pop();
         let activity = job
             .as_ref()
-            .map(|j| {
-                if compact {
-                    self.store.snapshot_job_events(&j.id)
-                } else {
-                    self.store.job_events(&j.id)
-                }
-            })
+            .map(|j| self.store.snapshot_job_events(&j.id))
             .transpose()?
             .unwrap_or_default();
         let running_jobs = self.active.lock().unwrap().len();
@@ -180,7 +184,7 @@ impl Engine {
             None => Value::Null,
         };
         Ok(
-            json!({"settings":settings,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
+            json!({"settings":settings,"project_available":Path::new(&settings.folder).is_dir(),"messages":messages,"earlier_messages":earlier_messages,"agents":agents,"agent_labels":agent_labels,"job":job,"job_usage":job_usage,"job_quality":job_quality,"cursor":cursor,"draft":draft.text,"draft_attachments":draft.attachments,"activity":activity,"running_jobs":running_jobs,
             "usage":self.store.get(&format!("usage:{}",folder_key(&settings.folder)))?.unwrap_or(json!({})),
             "limits":limits,"limit_errors":limit_errors,"version":VERSION}),
         )
@@ -259,9 +263,8 @@ impl Engine {
             !self.maintenance.load(std::sync::atomic::Ordering::SeqCst),
             "The engine is preparing an update. Reconnect after restart."
         );
-        let jobs = self.store.jobs()?;
-        if let Some(job) = jobs.iter().find(|j| j.request_id == request_id) {
-            return Ok(job.clone());
+        if let Some(job) = self.store.job_by_request(&request_id)? {
+            return Ok(job);
         }
         if draft_key.is_some() {
             let current = self.settings.lock().unwrap();
@@ -278,10 +281,11 @@ impl Engine {
             }
         }
         anyhow::ensure!(
-            !jobs
+            !self
+                .store
+                .running_jobs()?
                 .iter()
-                .any(|j| j.status == "running"
-                    && folder_key(&j.folder) == folder_key(&settings.folder)),
+                .any(|j| folder_key(&j.folder) == folder_key(&settings.folder)),
             "A job is already running for this project."
         );
         anyhow::ensure!(
@@ -565,7 +569,7 @@ impl Engine {
         let history = if job.fresh_context {
             Vec::new()
         } else {
-            self.store.messages(&job.folder)?
+            self.store.messages(&job.folder, 11, usize::MAX)?.0
         };
         let history = history.iter().rev().skip(1).take(10).collect::<Vec<_>>();
         let history = history

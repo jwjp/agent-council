@@ -1013,3 +1013,9 @@ small {
   font-size: 14px;
   margin-bottom: 6px;
 }
+.phone-earlier {
+  margin: 8px 0 16px;
+  text-align: center;
+  font-size: 13px;
+  color: #8b90a0;
+}

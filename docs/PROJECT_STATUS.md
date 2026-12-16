@@ -43,6 +43,16 @@ Last updated: 2026-12-16. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 
 ## Recent tasks — keep the latest five
 
+### 2026-12-16 — Long histories, long requests and project switching
+
+- The 3.2.0 beta line was merged into `main`; new work starts from `main`.
+- State snapshots carry recent messages only, with a control for earlier ones on the desktop. Job start and state no longer read every stored job, and their blocking work runs off the async threads.
+- The database has a schema version. At startup the engine removes notes, tool steps and message copies of finished jobs beyond the latest 20 per project. Conversations, drafts, jobs, phases, reviews and usage stay.
+- Prompts beyond the command-line limit go to Grok by file and to Antigravity by stdin; Cursor reports a clear error. Checked with fixtures and, for Antigravity, the real CLI's input parser without a model call.
+- The source uses runtime revision 21, so an installed beta.5 engine is replaced instead of reused.
+- A slow state response can no longer restore the previous project. The browser test reproduced this on the earlier code.
+- Passed locally on Windows: frontend and Rust tests, runtime and companion API suites, 39 desktop and 20 phone Edge UI checks. Not in a published build yet.
+
 ### 2026-12-16 — Security review follow-up
 
 - Phone access to a reference folder ends when the folder is removed on the PC. File previews refuse the app data folder as well as account folders. CLI output is bounded while it is read, and the final answer is bounded. Usage and account checks stop their whole process tree. An older engine is put in maintenance before it is replaced. The admin token is compared in constant time. The desktop event stream skips an unusable frame. Middle clicks no longer follow links in answers.
@@ -70,10 +80,3 @@ Last updated: 2026-12-16. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 - Shared desktop/phone progress shows parallel tasks, dependencies, awaiting application and applied/unapplied states. `task_merge` events survive snapshots/reconnect/restart. Runtime revision 19 ensures compatible host replacement. Updated agent instructions, README and generated runtime contract; retained existing unrelated working changes.
 - Verification: 28 frontend tests/build, 48 Rust tests, 36 desktop Edge checks, the embedded phone delegation check (including concurrent work/reload/layout), isolated host and standalone-EXE runtime/companion API suites, host boundaries, formatting and diff checks. Inspected both parallel screenshots. The initial combined frontend/Rust build raced embedded asset generation; reran Rust after frontend completion. Initial runtime assertions found `task_merge` missing from compact state; added retention and the regression passed. The final standalone EXE rebuilt after the Windows writer-lock refinement passed its full runtime/companion suites and native-bootstrap gate with port 1420 closed.
 - No live provider calls, physical phone test, trusted signing, release or Store update. Grok's existing 600-second CLI limit and limited tool-event progress remain unchanged. Next: close the old GUI and open `src-tauri/target/debug/AgentCouncil.exe`; use independent file assignments to exercise real-provider parallel work. Missing excluded dependencies/context should report BLOCKED; the lead verifies integrated files in the original project.
-
-### 2026-12-01 — Persisted file selections, job comparison and bounded review evidence
-
-- Desktop and companion drafts now retain `@{path}` selection fingerprints through reload. Selection hashes file content through 16 MiB, falls back to size/modified time above that limit, and rechecks supplied fingerprints on send; legacy text-only drafts still load. A typed token without saved metadata still receives scope/existence checks.
-- The desktop compares the latest 20 project jobs using provider-reported input/output/cache counts, review-process and changed-file counts, with a separate manual pass/issues assessment. Missing usage remains unknown and different requests are visibly flagged. An initial reviewer may request one bounded changed-file range (up to 80 lines); the host records the request and runs one additional review call before interpreting its verdict. Runtime revision 18 activates the new host behavior.
-- Verification: 27 frontend tests and desktop/mobile builds; 44 Rust tests; isolated runtime and companion API fixtures; 35 desktop and 20 companion Edge UI checks; three packaged native mock-IPC checks; Rust formatting, host dependency boundary and `git diff --check` passed. The initial runtime fixture lacked Codex usage events and was corrected; the first desktop UI run left the comparison table open over a later click, so the test now closes it before continuing. Desktop comparison and companion dashboard screenshots were inspected.
-- No live-provider cost comparison, physical-device test, trusted signing or release. Next: compare equivalent real jobs before stating any token savings percentage.

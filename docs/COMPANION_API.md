@@ -17,7 +17,7 @@ Project binding constrains gateway data access, event routing and the working di
 
 ## Companion listener — no local admin routes
 
-Snapshots contain the latest complete working note per agent and bounded phase/tool/error history; the full retained event history stays on the host. The browser applies note/phase/tool events directly and refreshes snapshots for messages, usage and job transitions, preserving newer streamed notes if an older snapshot response arrives late.
+Snapshots contain the latest complete working note per agent and bounded phase/tool/error history; the retained event history stays on the host. `messages` holds up to the latest 200 messages and 3 MiB, and `earlier_messages` counts the ones left out. The browser applies note/phase/tool events directly and refreshes snapshots for messages, usage and job transitions, preserving newer streamed notes if an older snapshot response arrives late.
 
 Council messages for explicit short-answer requests can include `report_summary`, a prefix of the full Markdown `text`. The companion shows the prefix with expandable review details.
 

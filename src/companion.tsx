@@ -903,6 +903,14 @@ function CompanionApp() {
                 n.scrollHeight - n.scrollTop - n.clientHeight < 100;
             }}
           >
+            {!!snapshot?.earlier_messages && (
+              <p className="phone-earlier">
+                {t(
+                  "Earlier messages are available on the PC.",
+                  "이전 대화는 PC에서 볼 수 있습니다.",
+                )}
+              </p>
+            )}
             {messages.length === 0 ? (
               <div className="phone-empty">
                 <span>✧</span>

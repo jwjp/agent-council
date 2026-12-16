@@ -589,11 +589,15 @@ async fn session(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
 }
 async fn snapshot(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
     let device = c.device(&headers)?;
-    let mut state = c.engine.state_for(
+    let (engine, key, settings) = (
+        c.engine.clone(),
+        draft_key(&device),
         effective(&device, &c.engine),
-        Some(&draft_key(&device)),
-        true,
-    )?;
+    );
+    let mut state = crate::server::blocking(move || {
+        engine.state_for(settings, Some(&key), crate::engine::RECENT_MESSAGES)
+    })
+    .await?;
     let own = state["job"]["request_id"]
         .as_str()
         .is_some_and(|r| r.starts_with(&format!("phone:{}:", device.id)));
@@ -655,15 +659,19 @@ async fn start(
     }
     let mut settings = effective(&device, &c.engine);
     settings.validate()?;
-    let job = c.engine.start_for(
-        input.request,
-        format!("phone:{}:{}", device.id, input.request_id),
-        settings,
-        Some(&draft_key(&device)),
-        &input.attachments,
-        crate::model::EvidenceMode::Compact,
-        false,
-    )?;
+    let engine = c.engine.clone();
+    let job = crate::server::blocking(move || {
+        engine.start_for(
+            input.request,
+            format!("phone:{}:{}", device.id, input.request_id),
+            settings,
+            Some(&draft_key(&device)),
+            &input.attachments,
+            crate::model::EvidenceMode::Compact,
+            false,
+        )
+    })
+    .await?;
     Ok(Json(json!(job)))
 }
 async fn cancel(
@@ -675,9 +683,8 @@ async fn cancel(
     let own = c
         .engine
         .store
-        .jobs()?
-        .iter()
-        .any(|j| j.id == id && j.request_id.starts_with(&format!("phone:{}:", device.id)));
+        .job_by_id(&id)?
+        .is_some_and(|j| j.request_id.starts_with(&format!("phone:{}:", device.id)));
     if !device.allow_work || !own {
         return Err(fail(
             StatusCode::FORBIDDEN,

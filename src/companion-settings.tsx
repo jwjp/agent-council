@@ -52,7 +52,10 @@ export function CompanionSettings({
   useEffect(() => {
     let alive = true;
     let initial = true;
-    const refresh = () =>
+    let waiting = false;
+    const refresh = () => {
+      if (waiting) return;
+      waiting = true;
       void api<Status>("/companion")
         .then((s) => {
           if (!alive) return;
@@ -65,7 +68,11 @@ export function CompanionSettings({
         })
         .catch((e) => {
           if (alive) setError(String(e));
+        })
+        .finally(() => {
+          waiting = false;
         });
+    };
     refresh();
     const timer = setInterval(refresh, 1500);
     return () => {

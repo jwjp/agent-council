@@ -48,6 +48,8 @@ fn main(){
  }
  if grok_alias {fs::write("wrong-provider.txt","Grok ran in place of Cursor").unwrap();std::process::exit(4);}
  let mut prompt=String::new();if ["codex","claude","gemini"].contains(&name.as_str()){use std::io::Read;std::io::stdin().read_to_string(&mut prompt).unwrap();}else{prompt=args.last().cloned().unwrap_or_default();}
+ if let Some(i)=args.iter().position(|a|a=="--prompt-file"){prompt=fs::read_to_string(&args[i+1]).unwrap();fs::write("long-grok.txt",&prompt).unwrap();}
+ if args.iter().any(|a|a=="--input-format"){use std::io::Read;prompt.clear();std::io::stdin().read_to_string(&mut prompt).unwrap();fs::write("long-agy.txt",&prompt).unwrap();}
  if prompt.contains("<delegation_planner>") {
   let action = if prompt.contains("<request>DELEGATE_ANSWER</request>") {"answer"} else if prompt.contains("<request>DELEGATE_QUESTION</request>") {"question"} else if prompt.contains("<request>DELEGATE_DIRECT</request>") {"direct"} else {"delegate"};
   let result = if prompt.contains("<request>DELEGATE_PARALLEL") {
