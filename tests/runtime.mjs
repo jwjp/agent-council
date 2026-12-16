@@ -1078,12 +1078,15 @@ try {
     longState.messages.filter((m) => m.stage === "error"),
     state.messages.filter((m) => m.stage === "error"),
   );
-  assert.ok(
-    readFileSync(join(project, "long-grok.txt"), "utf8").includes(longRequest),
-  );
-  const agyInput = readFileSync(join(project, "long-agy.txt"), "utf8");
-  assert.ok(JSON.parse(agyInput).message.content.includes(longRequest));
-  assert.deepEqual(readdirSync(join(data, "prompts")), []);
+  // Other systems accept this length as an argument.
+  if (process.platform === "win32") {
+    assert.ok(
+      readFileSync(join(project, "long-grok.txt"), "utf8").includes(longRequest),
+    );
+    const agyInput = readFileSync(join(project, "long-agy.txt"), "utf8");
+    assert.ok(JSON.parse(agyInput).message.content.includes(longRequest));
+    assert.deepEqual(readdirSync(join(data, "prompts")), []);
+  }
   await request("/settings", state.settings, "PUT");
   // A host stop must also close the CLI descendants, not just explicit job cancellation.
   rmSync(join(project, "fixture-pids.txt"), { force: true });
