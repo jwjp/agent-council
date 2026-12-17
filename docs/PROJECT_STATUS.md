@@ -45,6 +45,8 @@ Last updated: 2026-12-17. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 
 ### 2026-12-17 — Independent panes on latest main and local Store update check
 
+- Both hosted desktop platforms passed draft retention at b216384 and macOS completed WebKit. Windows Edge still compared an unexpanded temporary path. Shared the canonical copy check between runtime and pane fixtures and confirmed local Edge passed.
+
 - PR #10 follow-up. Windows and macOS CI both read an older draft after project deletion. Resolve the closest existing parent before rebuilding the missing path and cover symlinked parents on Unix. Runtime tests now validate canonical temporary directories and UUID names across platforms. Local Windows workspace tests (60), standalone debug build and its runtime fixture suite passed. Android dependency retrieval hit Maven HTTP 429 and was retried. Check hosted results on the PR.
 
 - Merged the independent-pane/shared-work source into a branch based on `main` at `6a00cc7`. Current source keeps the `3.2.0-beta.6` app version until a release is prepared and uses runtime revision 27. Proposal outcomes now list each agent's changed files, exact final-content matches, main rewrites, omissions and differing same-file proposals. Restored the account-check process-tree guard and the schema/backup-before-pruning behavior from latest main; project switching retains stale-response protection. Vite lockfile moved from 8.3.6 to 8.4.4.

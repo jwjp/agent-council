@@ -1,3 +1,4 @@
+import { assertTaskCopy } from "./task-copy.mjs";
 import { chromium, expect } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, readFileSync, existsSync, rmSync, createReadStream } from "node:fs";
@@ -105,7 +106,7 @@ try {
   await expect(pane).toContainText("independent working copy");
   const report = (await api("/state?thread=review2")).messages.find((message) => message.text.includes("Changed in independent working copy:"))?.text;
   const copy = report?.match(/Changed in independent working copy: (.+)\nPaths:/)?.[1]?.replace(/^\\\\\?\\/, "");
-  assert.ok(copy?.toLowerCase().startsWith(tmpdir().toLowerCase() + "\\agent-council-task-"));
+  assertTaskCopy(copy);
   rmSync(copy, { recursive: true, force: true });
   await pane.locator("textarea").fill("PARALLEL_CONTEXT");
   await pane.locator("textarea").press("Enter");

@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
-  realpathSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -12,18 +11,12 @@ import {
   statSync,
   rmdirSync,
 } from "node:fs";
-import { basename, dirname, join, resolve, delimiter } from "node:path";
+import { join, resolve, delimiter } from "node:path";
 import { exeSuffix, runtimeRevision } from "../scripts/host-paths.mjs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
-function assertTaskCopy(path) {
-  assert.ok(path);
-  const actual = realpathSync.native(path);
-  assert.equal(dirname(actual), realpathSync.native(tmpdir()));
-  assert.match(basename(actual), /^agent-council-task-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
-  assert.equal(basename(path), basename(actual));
-}
+import { assertTaskCopy } from "./task-copy.mjs";
 const root = mkdtempSync(join(tmpdir(), "council-rust-test-")),
   bin = join(root, "bin"),
   project = join(root, "project"),
