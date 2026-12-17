@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -238,11 +239,26 @@ pub fn draft_storage_key(folder: &str) -> anyhow::Result<String> {
                     .any(|p| matches!(p, std::path::Component::ParentDir)),
                 "Invalid draft folder."
             );
-            Path::new(folder)
-                .components()
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .into_owned()
+            let path = Path::new(folder);
+            let mut ancestor = path.parent().context("Invalid draft folder")?;
+            loop {
+                match canonical(ancestor.to_str().context("Invalid draft folder")?) {
+                    Ok(base) => {
+                        break Path::new(&base)
+                            .join(path.strip_prefix(ancestor)?)
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        ancestor = ancestor.parent().context("Invalid draft folder")?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Err(error) => return Err(error),
     };
@@ -265,6 +281,24 @@ mod tests {
         assert_eq!(draft_storage_key(&folder).unwrap(), key);
         assert!(draft_storage_key("relative/project").is_err());
         assert!(draft_storage_key(&format!("{folder}/../missing")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn draft_identity_preserves_symlinked_parent_after_project_removal() {
+        let root =
+            std::env::temp_dir().join(format!("council-draft-test-{}", uuid::Uuid::new_v4()));
+        let real = root.join("real");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        let project = root.join("alias/project");
+        std::fs::create_dir(&project).unwrap();
+        let key = draft_storage_key(project.to_str().unwrap()).unwrap();
+        std::fs::remove_dir(real.join("project")).unwrap();
+        assert_eq!(draft_storage_key(project.to_str().unwrap()).unwrap(), key);
+        std::fs::remove_file(root.join("alias")).unwrap();
+        std::fs::remove_dir(&real).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
     #[test]
     fn delegation_roles_and_legacy_defaults_are_validated() {

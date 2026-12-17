@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
+  realpathSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -11,11 +12,18 @@ import {
   statSync,
   rmdirSync,
 } from "node:fs";
-import { join, resolve, delimiter } from "node:path";
+import { basename, dirname, join, resolve, delimiter } from "node:path";
 import { exeSuffix, runtimeRevision } from "../scripts/host-paths.mjs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+function assertTaskCopy(path) {
+  assert.ok(path);
+  const actual = realpathSync.native(path);
+  assert.equal(dirname(actual), realpathSync.native(tmpdir()));
+  assert.match(basename(actual), /^agent-council-task-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
+  assert.equal(basename(path), basename(actual));
+}
 const root = mkdtempSync(join(tmpdir(), "council-rust-test-")),
   bin = join(root, "bin"),
   project = join(root, "project"),
@@ -1081,7 +1089,7 @@ try {
   const paneReport = state.messages.find((message) => message.text.includes("Changed in independent working copy:"))?.text;
   assert.ok(paneReport?.includes("pane-edit.txt"));
   const paneCopy = paneReport.match(/Changed in independent working copy: (.+)\nPaths:/)?.[1]?.replace(/^\\\\\?\\/, "");
-  assert.ok(paneCopy?.toLowerCase().startsWith(tmpdir().toLowerCase() + "\\agent-council-task-"), paneReport);
+  assertTaskCopy(paneCopy);
   assert.equal(readFileSync(join(paneCopy, "pane-edit.txt"), "utf8"), "edited by codex");
   rmSync(paneCopy, { recursive: true, force: true });
   await request("/jobs", { agent: "claude", broadcast_agents: ["claude", "codex"], broadcast_threads: ["review3"], request: "BROADCAST_EDIT", request_id: randomUUID() });
@@ -1135,7 +1143,7 @@ try {
   const broadcastConflict = state.messages.find((message) => message.text.includes("Merge conflict: broadcast-edit.txt"))?.text;
   assert.ok(broadcastConflict);
   const retained = broadcastConflict.match(/Changes retained in local temporary copy: (.+)/)?.[1]?.trim().replace(/^\\\\\?\\/, "");
-  assert.ok(retained?.toLowerCase().startsWith(tmpdir().toLowerCase() + "\\agent-council-task-"));
+  assertTaskCopy(retained);
   rmSync(retained, { recursive: true, force: true });
   console.log("PASS secondary edits remain separate and shared same-task proposals are combined by the main agent (CLI fixtures)");
   // A host stop must also close the CLI descendants, not just explicit job cancellation.
