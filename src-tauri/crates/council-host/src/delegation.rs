@@ -404,8 +404,10 @@ mod tests {
     use super::*;
     #[test]
     fn dependencies_are_bounded_and_overlap_or_reused_accounts_serialize() {
+        let root = std::env::temp_dir().join(format!("council-plan-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
         let s = Settings {
-            folder: std::env::current_dir().unwrap().to_string_lossy().into(),
+            folder: root.to_string_lossy().into(),
             workers: vec!["grok".into(), "codex".into()],
             ..Settings::default()
         };
@@ -444,11 +446,15 @@ mod tests {
                 .depends_on,
             Some(vec![1])
         );
+        std::fs::remove_dir(&root).unwrap();
     }
     #[test]
     fn plan_rejects_unselected_workers_and_unsafe_paths() {
+        let root = std::env::temp_dir().join(format!("council-plan-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("README.md"), "project\n").unwrap();
         let mut s = Settings::default();
-        s.folder = std::env::current_dir().unwrap().to_string_lossy().into();
+        s.folder = root.to_string_lossy().into();
         s.workers = vec!["grok".into()];
         let plan = |agent: &str, path: &str| {
             json!({"action":"delegate","summary":"Update README","tasks":[{"agent":agent,"instruction":"Update README and check it","files":[path]}]}).to_string()
@@ -485,5 +491,6 @@ mod tests {
             &s
         )
         .is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
