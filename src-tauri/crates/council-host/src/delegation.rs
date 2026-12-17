@@ -12,6 +12,23 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug)]
+struct Incomplete {
+    marker: String,
+    copy: std::path::PathBuf,
+}
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Worker reported {}. Partial work was not applied; working copy retained: {}",
+            self.marker,
+            self.copy.display()
+        )
+    }
+}
+impl std::error::Error for Incomplete {}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -192,6 +209,7 @@ impl Engine {
             for (i, task) in ready {
                 let engine = self.clone();
                 let token = wave_cancel.clone();
+                let user_cancel = cancel.clone();
                 let earlier = super::engine::clip(&reports, 3000);
                 pending.push(async move {
                     let stage = format!("delegate:{}", i + 1);
@@ -200,15 +218,17 @@ impl Engine {
                         let settings = s.clone();
                         let workspace = tokio::task::spawn_blocking(move || Workspace::create(&settings)).await??;
                         ensure!(!token.is_cancelled(), "Cancelled");
+                        let runtime = workspace.test_runtime(s);
                         let prompt = format!("{context}\n<delegated_task>{}</delegated_task>\n<assigned_files>{}</assigned_files>\n<earlier_results>{earlier}</earlier_results>\nYou are an implementation worker assigned by {}. Your current directory is a separate project working copy, including existing uncommitted files. Work ONLY in this current directory and only on assigned files; never locate or modify the original project. Hidden/generated/private files, references, Git metadata and dependency installations are excluded. If required context or dependencies are missing, report BLOCKED rather than inventing passing checks. Do not delegate or launch other agents. This working copy is not a security sandbox; the selected permission policy still applies. Start with IMPLEMENTED for completed changes or COMPLETED for verification, or BLOCKED/QUESTION if incomplete. Report actual changes and checks.", task.instruction, task.files.join("\n"), s.agent_label(lead));
+                        let prompt = format!("{prompt}\n<test_runtime>{runtime}</test_runtime>\nUse any discovered test interpreter only as a read-only dependency. The work and import/test target remains this working copy; do not run the original project's tests by absolute path.");
                         let report = engine.call_in(job, s, &task.agent, &prompt, &stage, "Working", true, token.clone(), &workspace.root).await.map_err(|error| {
-                            if !token.is_cancelled() { workspace.retain(); }
-                            anyhow::anyhow!("{error}. Local working copy: {}", workspace.root.display())
+                            if !user_cancel.is_cancelled() { workspace.retain(); }
+                            error.context(format!("Local working copy{}: {}", if user_cancel.is_cancelled() { " (cancelled; cleanup requested)" } else { " retained" }, workspace.root.display()))
                         })?;
                         engine.message(job, &task.agent, &report, &stage)?;
                         if matches!(report.lines().next().unwrap_or("").trim().trim_matches('*'), "BLOCKED" | "QUESTION") {
                             workspace.retain();
-                            anyhow::bail!("Worker reported an incomplete assignment. Local working copy: {}", workspace.root.display());
+                            return Err(Incomplete { marker: report.lines().next().unwrap_or("").trim().trim_matches('*').into(), copy: workspace.root.clone() }.into());
                         }
                         Ok::<_, anyhow::Error>((workspace, report))
                     }.await;
@@ -216,22 +236,49 @@ impl Engine {
                 });
             }
             let mut finished = Vec::new();
+            let mut failure_cause: Option<(usize, String)> = None;
             while let Some((i, task, outcome)) = pending.next().await {
                 if let Err(error) = &outcome {
+                    let interrupted = error.root_cause().to_string() == "Cancelled";
+                    let reason = if interrupted && failure_cause.is_some() {
+                        "peer_failure"
+                    } else if interrupted {
+                        "cancelled"
+                    } else if error.downcast_ref::<Incomplete>().is_some() {
+                        "blocked"
+                    } else {
+                        "failed"
+                    };
+                    let phase = match reason {
+                        "peer_failure" | "cancelled" => "Stopped",
+                        "blocked" => "Blocked",
+                        _ => "Failed",
+                    };
+                    let detail = if let Some((cause, agent)) =
+                        failure_cause.as_ref().filter(|_| reason == "peer_failure")
+                    {
+                        format!("Stopped because task {} ({}) could not complete. This worker did not return a final result; its changes were not applied. {error:#}", cause + 1, s.agent_label(agent))
+                    } else {
+                        format!("{error:#}")
+                    };
+                    if failure_cause.is_none() && !interrupted {
+                        failure_cause = Some((i, task.agent.clone()));
+                    }
                     wave_cancel.cancel();
                     failed = true;
                     let stage = format!("delegate:{}", i + 1);
-                    if !self
-                        .store
-                        .snapshot_job_events(&job.id)?
-                        .iter()
-                        .any(|e| e.stage == stage && e.kind == "phase" && e.text == "Failed")
+                    if phase != "Failed"
+                        || !self
+                            .store
+                            .snapshot_job_events(&job.id)?
+                            .iter()
+                            .any(|e| e.stage == stage && e.kind == "phase" && e.text == "Failed")
                     {
                         self.event(
                             job,
                             &task.agent,
                             "phase",
-                            "Failed",
+                            phase,
                             &stage,
                             serde_json::Value::Null,
                         );
@@ -240,11 +287,12 @@ impl Engine {
                         job,
                         &task.agent,
                         "error",
-                        &error.to_string(),
+                        &detail,
                         &stage,
-                        serde_json::Value::Null,
+                        json!({"reason":reason,"cause_task":failure_cause.as_ref().map(|(i,_)| i + 1),"cause_agent":failure_cause.as_ref().map(|(_,a)|a)}),
                     );
-                    reports.push_str(&format!("\nTask {} by {} failed: {error}. Pending tasks stopped; this wave was not applied.\n", i + 1, s.agent_label(&task.agent)));
+                    self.message(job, &task.agent, &detail, "error")?;
+                    reports.push_str(&format!("\nTask {} by {} ({reason}): {detail}. Pending tasks stopped; this wave was not applied.\n", i + 1, s.agent_label(&task.agent)));
                 }
                 finished.push((i, task, outcome));
             }
@@ -310,6 +358,7 @@ impl Engine {
                                 &stage,
                                 serde_json::Value::Null,
                             );
+                            self.message(job, &task.agent, &error.to_string(), "error")?;
                             self.event(
                                 job,
                                 &task.agent,
@@ -327,7 +376,7 @@ impl Engine {
         ensure!(!cancel.is_cancelled(), "Cancelled");
         self.workflow(job, "integration", &[lead.clone()]);
         let changes = Capture::changes(before, s).await.evidence();
-        let prompt = format!("{context}\n<delegation_results>{reports}</delegation_results>\n<working_tree_evidence>{changes}</working_tree_evidence>\nIntegrate and verify the original requested result. Attribute work to workers and distinguish your checks from reported checks. Do not call workers again or launch other agents. {} Start with IMPLEMENTED, ANSWER or QUESTION on its own line. Summarize completed, failed and skipped tasks and the original acceptance criteria; CLI success alone does not prove the requested change happened.",if failed { "A worker failed: summarize partial results read-only; do not silently substitute your own implementation for the assigned worker." } else { "Inspect actual files, resolve integration mistakes within scope, and run relevant checks." });
+        let prompt = format!("{context}\n<delegation_results>{reports}</delegation_results>\n<working_tree_evidence>{changes}</working_tree_evidence>\nIntegrate and verify the original requested result. Attribute work to workers and distinguish your checks from reported checks. Do not call workers again or launch other agents. {} For successful execution start with IMPLEMENTED, ANSWER or QUESTION on its own line. Summarize completed, failed and skipped tasks and the original acceptance criteria; CLI success alone does not prove the requested change happened.",if failed { "A worker could not complete: summarize partial results read-only. Explain the actual operational blocker, which peer was stopped because of it, unapplied/retained copies and the smallest recovery step. For this failed run start with ANSWER and report the blocker; do not label unapplied work IMPLEMENTED. The plan was already accepted: do not ask for a new project goal merely because execution failed. Do not silently substitute your own implementation for the assigned worker or apply retained changes." } else { "Inspect actual files, resolve integration mistakes within scope, and run relevant checks." });
         let report = self
             .call(
                 job,

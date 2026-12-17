@@ -122,6 +122,49 @@ fn snapshot(root: &Path, private: &[PathBuf]) -> Result<Snapshot> {
 }
 
 impl Workspace {
+    pub(crate) fn python_runtime(settings: &Settings) -> Option<PathBuf> {
+        let root = Path::new(&settings.folder).canonicalize().ok()?;
+        let private = files::private_dirs(&settings.agent_profiles);
+        for name in [".venv", "venv"] {
+            let env = root.join(name);
+            // Discover a local environment without copying it, probing credentials,
+            // running project code or changing the selected execution policy.
+            if env.canonicalize().ok().as_ref() != Some(&env)
+                || private.iter().any(|p| env.starts_with(p))
+            {
+                continue;
+            }
+            let config = env.join("pyvenv.cfg");
+            let Ok(meta) = fs::symlink_metadata(&config) else {
+                continue;
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16384 {
+                continue;
+            }
+            let executable = env.join(if cfg!(windows) {
+                "Scripts/python.exe"
+            } else {
+                "bin/python"
+            });
+            if executable.is_file() {
+                return Some(executable);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn test_runtime(&self, settings: &Settings) -> String {
+        match Self::python_runtime(settings) {
+            Some(python) => serde_json::json!({
+                "python": python,
+                "cwd": self.root,
+                "pytest_argv": [python.to_string_lossy().as_ref(), "-B", "-m", "pytest", "-p", "no:cacheprovider", "--basetemp", self.root.join(".pytest-tmp").to_string_lossy().as_ref()],
+                "instructions": "An existing project Python environment was found. Reuse this interpreter with the working copy as cwd; append assigned test paths. The interpreter/packages are read-only dependencies, not edit targets. Do not activate, install into, alter or copy the original environment. Keep test outputs in the working copy and use -B to avoid bytecode writes. Preserve any user restrictions on installs or execution. If it cannot run, report the actual error; this hint does not prove test success."
+            }).to_string(),
+            None => "No local .venv/venv interpreter was found. Inspect project setup instructions; report missing dependencies accurately and preserve the selected permission policy and any user installation restrictions.".into(),
+        }
+    }
+
     pub(crate) fn create(settings: &Settings) -> Result<Self> {
         let source = Path::new(&settings.folder).canonicalize()?;
         let mut private = files::private_dirs(&settings.agent_profiles);
@@ -169,6 +212,64 @@ impl Workspace {
     pub(crate) fn retain(&self) {
         self.retained
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Enumerate only visible, scoped files changed inside this copy. The
+    /// original bytes are validated again by `merge` before publication.
+    pub(crate) fn changed_paths(&self, settings: &Settings) -> Result<Vec<String>> {
+        let after = snapshot(&self.root, &[])?;
+        let names: BTreeSet<_> = self.base.keys().chain(after.keys()).collect();
+        let changed: Vec<String> = names
+            .into_iter()
+            .filter(|path| self.base.get(*path) != after.get(*path))
+            .cloned()
+            .collect();
+        ensure!(
+            changed.len() <= 20,
+            "Working copy changed more than 20 files"
+        );
+        if !changed.is_empty() {
+            files::planned_paths(settings, &changed)?;
+        }
+        Ok(changed)
+    }
+
+    /// Compare a proposed file with the lead's final copy, including deletions.
+    pub(crate) fn matches_path(&self, other: &Workspace, relative: &str) -> Result<bool> {
+        Ok(read(&self.root.join(relative))? == read(&other.root.join(relative))?)
+    }
+
+    /// Stage proposal files as hidden reference context in the lead's copy.
+    /// They are excluded from its final changed-file snapshot and merge.
+    pub(crate) fn stage_proposal(
+        &self,
+        settings: &Settings,
+        lead_root: &Path,
+        label: &str,
+    ) -> Result<Vec<String>> {
+        ensure!(
+            matches!(label, "main" | "review2" | "review3"),
+            "Invalid proposal label"
+        );
+        let changed = self.changed_paths(settings)?;
+        let target_root = lead_root.join(".agent-council-proposals").join(label);
+        fs::create_dir_all(&target_root)?;
+        let mut deleted = Vec::new();
+        for relative in &changed {
+            match read(&self.root.join(relative))? {
+                Some(bytes) => {
+                    let target = target_root.join(relative);
+                    fs::create_dir_all(target.parent().context("Proposal parent")?)?;
+                    fs::write(target, bytes)?;
+                }
+                None => deleted.push(relative.clone()),
+            }
+        }
+        fs::write(
+            target_root.join("deleted.json"),
+            serde_json::to_vec(&deleted)?,
+        )?;
+        Ok(changed)
     }
 
     fn merge_inner(&self, settings: &Settings, assigned: &[String]) -> Result<usize> {
@@ -319,6 +420,35 @@ mod tests {
             ..Settings::default()
         };
         (dir, s)
+    }
+    #[test]
+    fn discovers_python_as_dependency_without_copying_or_activating_it() {
+        let (root, s) = project();
+        assert!(Workspace::python_runtime(&s).is_none());
+        let env = root.join(".venv");
+        let bin = env.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(env.join("pyvenv.cfg"), b"version = fixture").unwrap();
+        let python = bin.join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
+        fs::write(&python, b"fixture only, never executed").unwrap();
+        let w = Workspace::create(&s).unwrap();
+        assert!(!w.root.join(".venv").exists());
+        assert_eq!(
+            Workspace::python_runtime(&s),
+            Some(python.canonicalize().unwrap())
+        );
+        let hint: serde_json::Value = serde_json::from_str(&w.test_runtime(&s)).unwrap();
+        assert_eq!(hint["cwd"], w.root.to_string_lossy().as_ref());
+        assert_eq!(hint["pytest_argv"][1], "-B");
+        assert_eq!(hint["pytest_argv"][5], "no:cacheprovider");
+        fs::remove_file(env.join("pyvenv.cfg")).unwrap();
+        assert!(Workspace::python_runtime(&s).is_none());
+        drop(w);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn copies_dirty_bytes_and_merges_add_modify_delete_without_git() {

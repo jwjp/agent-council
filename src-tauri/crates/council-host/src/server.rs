@@ -42,17 +42,23 @@ impl IntoResponse for ApiError {
         (self.0, Json(json!({"error":self.1}))).into_response()
     }
 }
-fn authorized(header: Option<&HeaderValue>, token: &str) -> bool {
-    use subtle::ConstantTimeEq;
-    header.is_some_and(|value| {
-        value
-            .as_bytes()
-            .ct_eq(format!("Bearer {token}").as_bytes())
-            .into()
-    })
+/// Compares secrets without stopping at the first differing byte, so response
+/// timing does not reveal how much of a guessed token was correct.
+fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+    let mut diff = given.len() ^ expected.len();
+    for (i, byte) in expected.iter().enumerate() {
+        diff |= usize::from(given.get(i).copied().unwrap_or(0) ^ byte);
+    }
+    diff == 0
 }
 async fn auth(State(s): State<Server>, req: Request, next: Next) -> Response {
-    if !authorized(req.headers().get(header::AUTHORIZATION), &s.token) {
+    let expected = format!("Bearer {}", s.token);
+    let given = req
+        .headers()
+        .get("authorization")
+        .map(|h| h.as_bytes())
+        .unwrap_or_default();
+    if !same_secret(given, expected.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Authentication required"})),
@@ -62,13 +68,21 @@ async fn auth(State(s): State<Server>, req: Request, next: Next) -> Response {
     next.run(req).await
 }
 pub fn router(s: Server) -> Router {
-    let origins = [
+    let mut origins = [
         "tauri://localhost",
         "http://tauri.localhost",
         "https://tauri.localhost",
         "http://127.0.0.1:1420",
     ]
-    .map(|s| s.parse::<HeaderValue>().unwrap());
+    .map(|s| s.parse::<HeaderValue>().unwrap())
+    .to_vec();
+    // A browser test can use its own loopback Vite port without touching the
+    // user's running preview. The bearer token and loopback listener remain required.
+    if let Ok(port) = std::env::var("AGENT_COUNCIL_DEV_PORT") {
+        if let Ok(port) = port.parse::<std::num::NonZeroU16>() {
+            origins.push(format!("http://127.0.0.1:{port}").parse().unwrap());
+        }
+    }
     Router::new()
         .route(
             "/v1/health",
@@ -138,20 +152,30 @@ pub fn router(s: Server) -> Router {
         )
         .with_state(s)
 }
-/// Runs database and launcher work off the async workers, so it cannot stall
-/// cancellation or event streams.
-pub(crate) async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await?
+/// State assembly reads SQLite and probes CLI launchers; keep it off async workers.
+async fn blocking_state(s: &Server) -> ApiResult {
+    let engine = s.engine.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || engine.state())
+            .await
+            .map_err(anyhow::Error::from)??,
+    ))
 }
 #[derive(Deserialize)]
-struct History {
-    history: Option<usize>,
+struct ThreadQuery {
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
 }
-async fn snapshot(State(s): State<Server>, Query(q): Query<History>) -> ApiResult {
-    let history = q.history.unwrap_or(crate::engine::RECENT_MESSAGES);
-    Ok(Json(blocking(move || s.engine.state(history)).await?))
+async fn snapshot(
+    State(s): State<Server>,
+    axum::extract::Query(query): axum::extract::Query<ThreadQuery>,
+) -> ApiResult {
+    let engine = s.engine.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || engine.thread_state(&query.thread))
+            .await
+            .map_err(anyhow::Error::from)??,
+    ))
 }
 async fn job_changes(
     State(s): State<Server>,
@@ -237,13 +261,11 @@ async fn job_assessment(
     Ok(Json(json!({"ok":true})))
 }
 async fn settings(State(s): State<Server>, Json(config): Json<Settings>) -> ApiResult {
-    Ok(Json(
-        blocking(move || {
-            s.engine.save_settings(config)?;
-            s.engine.state(crate::engine::RECENT_MESSAGES)
-        })
-        .await?,
-    ))
+    let engine = s.engine.clone();
+    tokio::task::spawn_blocking(move || engine.save_settings(config))
+        .await
+        .map_err(anyhow::Error::from)??;
+    blocking_state(&s).await
 }
 fn account_reply(value: impl serde::Serialize) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
@@ -304,19 +326,31 @@ async fn maintenance(State(s): State<Server>, Json(input): Json<Maintenance>) ->
 #[derive(Deserialize)]
 struct Draft {
     folder: String,
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
     text: String,
     #[serde(default)]
     attachments: Vec<crate::files::AttachmentHint>,
 }
 async fn draft(State(s): State<Server>, Json(draft): Json<Draft>) -> ApiResult {
+    if !matches!(draft.thread.as_str(), "main" | "review2" | "review3") {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Unknown conversation.".into(),
+        ));
+    }
     let saved = crate::files::SavedDraft {
         text: draft.text,
         attachments: draft.attachments,
     };
     saved.validate()?;
-    s.engine
-        .store
-        .put(&draft_storage_key(&draft.folder)?, &json!(saved))?;
+    let key = draft_storage_key(&draft.folder)?;
+    let key = if draft.thread == "main" {
+        key
+    } else {
+        format!("{key}:{}", draft.thread)
+    };
+    s.engine.store.put(&key, &json!(saved))?;
     Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
@@ -378,6 +412,14 @@ async fn list_files(
 struct Start {
     request: String,
     request_id: String,
+    #[serde(default = "council_core::main_thread")]
+    thread: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    broadcast_agents: Vec<String>,
+    #[serde(default)]
+    broadcast_threads: Vec<String>,
     #[serde(default)]
     attachments: Vec<crate::files::AttachmentHint>,
     #[serde(default)]
@@ -386,16 +428,57 @@ struct Start {
     fresh_context: bool,
 }
 async fn start(State(s): State<Server>, Json(input): Json<Start>) -> ApiResult {
-    let job = blocking(move || {
-        s.engine.start(
-            input.request,
-            input.request_id,
-            &input.attachments,
-            input.evidence_mode,
-            input.fresh_context,
-        )
+    let engine = s.engine.clone();
+    let job = tokio::task::spawn_blocking(move || {
+        if input.thread == "main" {
+            if let Some(agent) = input.agent.as_deref() {
+                anyhow::ensure!(
+                    !input.fresh_context,
+                    "Unsupported desktop conversation option."
+                );
+                engine.start_desktop(
+                    input.request,
+                    input.request_id,
+                    agent,
+                    input.broadcast_agents,
+                    input.broadcast_threads,
+                    &input.attachments,
+                )
+            } else {
+                anyhow::ensure!(
+                    input.broadcast_agents.is_empty(),
+                    "Shared work needs a main agent."
+                );
+                anyhow::ensure!(
+                    input.broadcast_threads.is_empty(),
+                    "Shared panes need a main agent."
+                );
+                engine.start(
+                    input.request,
+                    input.request_id,
+                    &input.attachments,
+                    input.evidence_mode,
+                    input.fresh_context,
+                )
+            }
+        } else {
+            anyhow::ensure!(
+                input.attachments.is_empty()
+                    && !input.fresh_context
+                    && input.broadcast_agents.is_empty()
+                    && input.broadcast_threads.is_empty(),
+                "Unsupported parallel conversation options."
+            );
+            engine.start_thread(
+                &input.thread,
+                input.agent.as_deref().unwrap_or(""),
+                input.request,
+                input.request_id,
+            )
+        }
     })
-    .await?;
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(Json(json!(job)))
 }
 async fn cancel(State(s): State<Server>, Path(id): Path<String>) -> ApiResult {
@@ -457,12 +540,6 @@ pub async fn serve() -> Result<()> {
     let engine = Engine::new()?;
     let companion = crate::companion::Companion::new(engine.clone())?;
     tokio::spawn(companion.clone().run());
-    let history = engine.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = history.store.trim_progress(&data_dir()) {
-            eprintln!("Cannot trim old progress: {error}");
-        }
-    });
     let path = data_dir().join("runtime.json");
     let temp = data_dir().join("runtime.json.tmp");
     {
@@ -536,30 +613,35 @@ pub async fn connect() -> Result<Runtime> {
             runtime.revision <= RUNTIME_REVISION,
             "A newer Agent Council engine is running. Open the newer app to reconnect."
         );
-        let snapshot: Value = reqwest::Client::new()
-            .get(format!("{}/v1/state", runtime.url))
-            .bearer_auth(&runtime.token)
-            .send()
-            .await?
-            .json()
-            .await?;
-        anyhow::ensure!(
-            snapshot["running_jobs"].as_u64() == Some(0),
-            "Finish or cancel the older app's running tasks before restarting."
-        );
-        // Block new work first: a paired phone could start a job after the check above.
-        let blocked = reqwest::Client::new()
+        // Reserve the old engine first: maintenance mode atomically checks that no
+        // job is running and refuses new starts, so none can begin between the
+        // check and the forced stop below.
+        let client = reqwest::Client::new();
+        let reserve = client
             .post(format!("{}/v1/maintenance", runtime.url))
             .bearer_auth(&runtime.token)
-            .json(&json!({"enabled":true}))
+            .json(&serde_json::json!({"enabled": true}))
             .send()
-            .await?
-            .status();
-        // Engines older than the maintenance endpoint answer 404.
-        anyhow::ensure!(
-            blocked.is_success() || blocked == reqwest::StatusCode::NOT_FOUND,
-            "Finish or cancel the older app's running tasks before restarting."
-        );
+            .await?;
+        if reserve.status() == reqwest::StatusCode::NOT_FOUND {
+            // Engines older than the maintenance route only offer the snapshot check.
+            let snapshot: Value = client
+                .get(format!("{}/v1/state", runtime.url))
+                .bearer_auth(&runtime.token)
+                .send()
+                .await?
+                .json()
+                .await?;
+            anyhow::ensure!(
+                snapshot["running_jobs"].as_u64() == Some(0),
+                "Finish or cancel the older app's running tasks before restarting."
+            );
+        } else {
+            anyhow::ensure!(
+                reserve.status().is_success(),
+                "Finish or cancel the older app's running tasks before restarting."
+            );
+        }
         #[cfg(windows)]
         {
             let mut stop = tokio::process::Command::new("taskkill.exe");
@@ -596,24 +678,15 @@ pub async fn connect() -> Result<Runtime> {
         "The Rust runtime did not start. See the runtime log in the AgentCouncil data folder."
     )
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod secret_tests {
+    use super::same_secret;
     #[test]
-    fn only_the_exact_bearer_token_is_authorized() {
-        let check = |value: &str| authorized(Some(&HeaderValue::from_str(value).unwrap()), "abc");
-        assert!(check("Bearer abc"));
-        for wrong in [
-            "Bearer abd",
-            "Bearer ab",
-            "Bearer abcd",
-            "bearer abc",
-            "abc",
-            "",
-        ] {
-            assert!(!check(wrong), "{wrong}");
-        }
-        assert!(!authorized(None, "abc"));
+    fn secrets_must_match_exactly() {
+        assert!(same_secret(b"Bearer abc", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer abd", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer ab", b"Bearer abc"));
+        assert!(!same_secret(b"Bearer abcd", b"Bearer abc"));
+        assert!(!same_secret(b"", b"Bearer abc"));
     }
 }

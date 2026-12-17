@@ -31,6 +31,11 @@ interface Meta {
   auth_source?: string;
   updated_at?: string;
   refreshing?: boolean;
+  percent_basis?: string;
+}
+export function usageName(agent: string, labels?: Snapshot["agent_labels"]) {
+  const name = agentName(agent, labels);
+  return agent.includes("-") ? name : name.replace(/ (Code|Agent|CLI)$/, "");
 }
 export function Usage({
   state,
@@ -72,13 +77,7 @@ export function Usage({
     >
       <header>
         <div>
-          <strong>{t("Account usage", "계정 사용량")}</strong>
-          <p>
-            {t(
-              "Highest reported usage per account",
-              "계정별로 가장 많이 사용한 한도를 표시합니다.",
-            )}
-          </p>
+          <strong>{t("Usage", "사용량")}</strong>
         </div>
         <span className="grow" />
         <button
@@ -104,11 +103,6 @@ export function Usage({
         </button>
       </header>
       <div className="usage-scroll scrollable">
-        <div className="usage-columns" aria-hidden="true">
-          <span>{t("Account", "계정")}</span>
-          <span>{t("Used", "사용률")}</span>
-          <span>{t("Resets in", "초기화")}</span>
-        </div>
         {agentChoices(state.settings).map((a) => {
           const ws = windows(a, state.limits[a]),
             summary = summaryWindow(ws),
@@ -134,6 +128,7 @@ export function Usage({
               <button
                 className="usage-agent-heading"
                 aria-expanded={expanded}
+                aria-label={`${agentName(a, state.agent_labels)} · ${summary ? [summary.label, percent(summary.used), stale ? t("Last known", "이전 조회값") : countdown(summary.reset)].filter(Boolean).join(" · ") : status}`}
                 onClick={() => setDetail(expanded ? "" : a)}
               >
                 <span className="usage-account">
@@ -144,24 +139,18 @@ export function Usage({
                     {agentMark(a)}
                   </span>
                   <strong title={agentName(a, state.agent_labels)}>
-                    {agentName(a, state.agent_labels)}
+                    {usageName(a, state.agent_labels)}
                   </strong>
                 </span>
                 {summary ? (
                   <>
-                    <span className="usage-reading" title={summary.label}>
-                      <span className="window-meter" aria-hidden="true">
-                        <i
-                          className={summary.used >= 85 ? "high" : ""}
-                          style={{ width: `${summary.used}%` }}
-                        />
-                      </span>
-                      <strong>{percent(summary.used)}</strong>
-                    </span>
-                    <span className={stale ? "quota-stale" : "usage-reset"}>
+                    <span className={stale ? "quota-stale" : "usage-reset"} title={`${summary.label} · ${summary.reset ? new Date(summary.reset * 1000).toLocaleString() : t("Reset not reported", "초기화 시각 미제공")}`}>
                       {stale
                         ? t("Last known", "이전 조회값")
                         : countdown(summary.reset) || "—"}
+                    </span>
+                    <span className="usage-reading" title={summary.label}>
+                      <strong>{percent(summary.used)}</strong>
                     </span>
                   </>
                 ) : (
@@ -197,14 +186,10 @@ export function Usage({
                           ? countdown(w.reset)
                           : t("Reset not reported", "초기화 시각 미제공")}
                       </small>
-                      <p className="window-left">
-                        {percent(100 - w.used)} {t("remaining", "남음")}
-                        {w.reset &&
-                          ` · ${new Date(w.reset * 1000).toLocaleString()}`}
-                      </p>
                     </div>
                   ))}
                   <>
+                    {meta.percent_basis === "weekly_zero_usage" && <p className="usage-help">{t("Weekly zero usage identified from matching billing periods and zero usage balances.", "일치하는 주간 결제 기간과 사용액 0을 확인한 값입니다.")}</p>}
                     {meta.status === "cli_only" ? (
                       <p className="usage-help">
                         {t(
@@ -287,12 +272,6 @@ export function Usage({
           );
         })}
       </div>
-      <footer>
-        {t(
-          "Select an account for all limits and project tokens.",
-          "계정을 선택하면 전체 한도와 프로젝트 토큰을 볼 수 있습니다.",
-        )}
-      </footer>
       {error && <p className="danger-text">{error}</p>}
     </section>
   );

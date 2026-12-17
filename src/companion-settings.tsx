@@ -52,10 +52,12 @@ export function CompanionSettings({
   useEffect(() => {
     let alive = true;
     let initial = true;
-    let waiting = false;
+    // Skip a tick while the previous request is still waiting, so a slow host does not
+    // accumulate overlapping status requests.
+    let pending = false;
     const refresh = () => {
-      if (waiting) return;
-      waiting = true;
+      if (pending) return;
+      pending = true;
       void api<Status>("/companion")
         .then((s) => {
           if (!alive) return;
@@ -70,7 +72,7 @@ export function CompanionSettings({
           if (alive) setError(String(e));
         })
         .finally(() => {
-          waiting = false;
+          pending = false;
         });
     };
     refresh();

@@ -38,6 +38,30 @@ fn window(label: &str, used: f64, reset: &Value) -> Value {
 fn result(windows: Vec<Value>, source: &str) -> Value {
     json!({"status":if windows.is_empty(){"unavailable"}else{"ok"},"windows":windows,"source":source,"updated_at":crate::model::now(),"message":if windows.is_empty(){"The provider did not report a quota for this account."}else{""}})
 }
+
+// The unified weekly response can elide creditUsagePercent when no usage is
+// recorded. Recognize only the observed zero-balance shape, never a generic
+// missing field. Informed by Orca's weekly-period guard (see third-party notice).
+fn grok_weekly_zero(c: &Value) -> bool {
+    let period = &c["currentPeriod"];
+    let start = timestamp(&period["start"]);
+    let end = timestamp(&period["end"]);
+    c["isUnifiedBillingUser"] == true
+        && c.get("creditUsagePercent").is_none()
+        && period["type"] == "USAGE_PERIOD_TYPE_WEEKLY"
+        && start.is_some()
+        && start.is_some_and(|start| start <= chrono::Utc::now().timestamp() as f64)
+        && start == timestamp(&c["billingPeriodStart"])
+        && end == timestamp(&c["billingPeriodEnd"])
+        && end
+            .is_some_and(|end| end > start.unwrap() && end > chrono::Utc::now().timestamp() as f64)
+        && ["onDemandCap", "onDemandUsed", "prepaidBalance"]
+            .iter()
+            .all(|key| number(&c[*key]["val"]) == Some(0.0))
+        && ["monthlyLimit", "used"]
+            .iter()
+            .all(|key| c.get(*key).is_none() || number(&c[*key]["val"]) == Some(0.0))
+}
 fn claude_label(raw: &str) -> &str {
     match raw {
         "five_hour" | "fiveHour" | "session" => "5 hours",
@@ -196,6 +220,8 @@ pub fn normalize(agent: &str, v: &Value, source: &str) -> Value {
                 .unwrap_or(&c["billingPeriodEnd"]);
             if let Some(percent) = number(&c["creditUsagePercent"]) {
                 windows.push(window("Weekly", percent, reset));
+            } else if grok_weekly_zero(c) {
+                windows.push(window("Weekly", 0.0, reset));
             } else if let (Some(used), Some(limit)) =
                 (number(&c["used"]["val"]), number(&c["monthlyLimit"]["val"]))
             {
@@ -254,6 +280,10 @@ pub fn normalize(agent: &str, v: &Value, source: &str) -> Value {
         _ => {}
     }
     let mut output = result(windows, source);
+    let grok_config = v.get("config").filter(|v| v.is_object()).unwrap_or(v);
+    if agent == "grok" && grok_weekly_zero(grok_config) {
+        output["percent_basis"] = json!("weekly_zero_usage");
+    }
     if agent == "agent" && v["isUnlimited"] == true {
         output["status"] = json!("unlimited");
         output["message"] = json!("Unlimited plan · no quota percentage reported");
@@ -641,6 +671,75 @@ mod tests {
             "test",
         );
         assert_eq!(v["windows"], json!([]));
+    }
+    #[test]
+    fn grok_weekly_zero_requires_matching_periods_and_explicit_zero_balances() {
+        let start = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let end = (chrono::Utc::now() + chrono::Duration::days(6)).to_rfc3339();
+        let config = json!({"isUnifiedBillingUser":true,
+            "currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":start,"end":end},
+            "billingPeriodStart":start,"billingPeriodEnd":end,
+            "onDemandCap":{"val":0},"onDemandUsed":{"val":0},"prepaidBalance":{"val":0}});
+        let valid = normalize("grok", &json!({"config":config}), "test");
+        assert_eq!(valid["windows"][0]["used"], 0.0);
+        assert_eq!(valid["windows"][0]["label"], "Weekly");
+        assert_eq!(valid["percent_basis"], "weekly_zero_usage");
+        let mut cases = Vec::new();
+        for key in ["onDemandCap", "onDemandUsed", "prepaidBalance"] {
+            let mut missing = config.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            cases.push(missing);
+            for amount in [json!(1), json!(-1), json!(null), json!("invalid")] {
+                let mut c = config.clone();
+                c[key]["val"] = amount;
+                cases.push(c);
+            }
+        }
+        for field in ["billingPeriodStart", "billingPeriodEnd"] {
+            let mut c = config.clone();
+            c[field] = json!("2099-01-01T00:00:00Z");
+            cases.push(c);
+        }
+        for val in [json!(null), json!("invalid")] {
+            let mut c = config.clone();
+            c["creditUsagePercent"] = val;
+            cases.push(c);
+        }
+        let mut c = config.clone();
+        c["currentPeriod"]["type"] = json!("USAGE_PERIOD_TYPE_MONTHLY");
+        cases.push(c);
+        let mut c = config.clone();
+        c["isUnifiedBillingUser"] = json!(false);
+        cases.push(c);
+        let mut c = config.clone();
+        c["used"] = json!({"val":2});
+        cases.push(c);
+        for (start, end) in [
+            ("2000-01-01T00:00:00Z", "2000-01-08T00:00:00Z"),
+            ("2099-01-01T00:00:00Z", "2099-01-08T00:00:00Z"),
+        ] {
+            let mut c = config.clone();
+            c["currentPeriod"]["start"] = json!(start);
+            c["billingPeriodStart"] = json!(start);
+            c["currentPeriod"]["end"] = json!(end);
+            c["billingPeriodEnd"] = json!(end);
+            cases.push(c);
+        }
+        for c in cases {
+            assert!(!grok_weekly_zero(&c), "{c}");
+        }
+        let mut c = config.clone();
+        c["creditUsagePercent"] = json!(23);
+        let direct = normalize("grok", &json!({"config":c}), "test");
+        assert_eq!(direct["windows"][0]["used"], 23.0);
+        assert!(direct.get("percent_basis").is_none());
+        let mut c = config;
+        c["monthlyLimit"] = json!({"val":100});
+        c["used"] = json!({"val":10});
+        assert_eq!(
+            normalize("grok", &json!({"config":c}), "test")["windows"][0]["used"],
+            10.0
+        );
     }
     #[test]
     fn cursor_uses_reported_plan_percent_before_raw_budget() {
