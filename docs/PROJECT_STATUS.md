@@ -46,7 +46,7 @@ Last updated: 2026-12-18. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 ### 2026-12-18 - Windows Store candidate 3.2.4.0
 
 - Updated desktop versions and locks to 3.2.0-beta.7, runtime 27. PR #10 at aa4ed7b passed Windows, macOS, Android emulator and iOS simulator checks after retrying iOS OCR compilation. Inspected both pairing screens. Physical phone verification is separate by owner decision.
-- Verify candidate CI, embedded release GUI and upgrade from beta.6 before merging and submitting the x64 package. No Store publication claimed.
+- Synced the shared core version in the mobile lock after CI rejected the stale entry. The upgrade fixture now expects legacy messages in main and still compares every existing field. Beta.6 to beta.7 isolated upgrade, release runtime and companion fixtures passed. Verified the native tauri.localhost beta.7 GUI with three panes, Korean shared preview and independent input restoration while port 1420 stayed occupied. Store x64 MSIX SHA-256 28f81a83cb14ca7e8d00dc5f31e3b8535c2b7dae313a0d705439f19c38ed1669 contains the verified release EXE (852a7529200c9570ae38fd37058d921a0fc9564c88884f02e882b8bca9e59904). Check CI and Partner Center before recording publication.
 
 ### 2026-12-17 — Independent panes on latest main and local Store update check
 

@@ -285,7 +285,8 @@ try {
   assert.deepEqual(after.settings.agent_profiles, before.settings.agent_profiles || []);
   assert.equal(after.settings.execution_mode, "review");
   assert.deepEqual(after.settings.workers, []);
-  assert.deepEqual(after.messages, before.messages);
+  const migrated = (messages) => messages.map((message) => ({ thread: "main", ...message }));
+  assert.deepEqual(after.messages, migrated(before.messages));
   assert.deepEqual(after.usage, before.usage);
   for (const [key, value] of Object.entries(before.job)) {
     assert.deepEqual(after.job[key], value, `Job ${key} changed during upgrade`);
@@ -301,7 +302,7 @@ try {
   );
 
   const phoneAfter = await json(await work.request("/state"));
-  assert.deepEqual(phoneAfter.messages, phoneBefore.messages);
+  assert.deepEqual(phoneAfter.messages, migrated(phoneBefore.messages));
   assert.equal(phoneAfter.draft, "Private phone draft 한글");
   assert.equal((await json(await work.request("/session"))).id, workSession.id);
   assert.equal(
@@ -332,7 +333,7 @@ try {
     }),
   );
   assert.equal(repeated.id, phoneJob.id);
-  assert.deepEqual((await local("/state")).messages, before.messages);
+  assert.deepEqual((await local("/state")).messages, migrated(before.messages));
   assert.equal((await local("/state")).running_jobs, 0);
   console.log(
     "PASS existing device cookies/drafts and read-only access survive; old invitations expire and accepted IDs do not rerun",
