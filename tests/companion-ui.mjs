@@ -114,20 +114,17 @@ try {
     if (process.platform !== "win32")
       chmodSync(join(bin, name + suffix), 0o755);
   }
-  try {
-    await fetch("http://127.0.0.1:1420");
-    throw Error("Port 1420 is already in use");
-  } catch (e) {
-    if (String(e).includes("already in use")) throw e;
-  }
+  const vitePort = await free();
+  const viteOrigin = `http://127.0.0.1:${vitePort}`;
+  env.AGENT_COUNCIL_DEV_PORT = String(vitePort);
   web = spawn(
     process.execPath,
-    ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1"],
+    ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
     { env, windowsHide: true, stdio: "ignore" },
   );
   for (let i = 0; i < 100; i++) {
     try {
-      if ((await fetch("http://127.0.0.1:1420")).ok) break;
+      if ((await fetch(viteOrigin)).ok) break;
     } catch {}
     await pause(100);
   }
@@ -137,7 +134,7 @@ try {
       : await chromium.launch({ channel: "msedge", headless: true });
   page = await browser.newPage({ viewport: { width: 1180, height: 900 } });
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.goto("http://127.0.0.1:1420");
+  await page.goto(viteOrigin);
   await expect(page.getByText("Engine connected", { exact: true })).toBeVisible(
     { timeout: 25000 },
   );
@@ -289,6 +286,12 @@ try {
   await input.fill("한글 초안 보관");
   await input.press("Shift+Enter");
   await expect(input).toHaveValue("한글 초안 보관\n");
+  await input.fill("first second");
+  await input.evaluate((el) => el.setSelectionRange(5, 6));
+  await input.press("Alt+Enter");
+  await expect(input).toHaveValue("first\nsecond");
+  assert.deepEqual(await input.evaluate(el => [el.selectionStart, el.selectionEnd]), [6, 6]);
+  await input.fill("한글 초안 보관\n");
   await input.evaluate((el) =>
     el.dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -307,7 +310,7 @@ try {
   await expect(input).toHaveValue("한글 초안 보관\n", { timeout: 10000 });
   assert.equal((await local("/state")).draft, "Desktop draft stays here");
   pass(
-    "Korean composition, Shift+Enter, focus/language changes and private drafts survive reload",
+    "Korean composition, Shift/Alt+Enter, focus/language changes and private drafts survive reload",
   );
   await phone.getByRole("button", { name: "프로젝트 파일 보기" }).click();
   const phoneFiles = phone.getByRole("dialog", { name: "프로젝트 파일" });

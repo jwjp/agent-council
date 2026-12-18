@@ -156,23 +156,29 @@ fn grant(device: &Device) -> Value {
         "expires":device.expires,"protocol":"companion-v1"})
 }
 fn effective(device: &Device, engine: &Engine) -> Settings {
-    let mut settings = device.settings.clone();
-    let host = engine.settings.lock().unwrap().clone();
-    // Removing a reference folder on the PC also ends a paired phone's access to it.
-    settings.references.retain(|granted| {
-        host.references
-            .iter()
-            .any(|kept| folder_key(kept) == folder_key(granted))
-    });
-    let current = host.permissions;
+    let host = engine.settings.lock().unwrap();
+    cap_grant(&device.settings, &host.permissions, &host.references)
+}
+/// A device keeps what it was granted at pairing, but never more than the host allows now:
+/// a lower host permission policy applies, and a reference folder the host has since
+/// removed is no longer readable or sent to agents.
+fn cap_grant(granted: &Settings, permissions: &str, references: &[String]) -> Settings {
+    let mut settings = granted.clone();
     let rank = |s: &str| match s {
         "all" => 2,
         "coder" => 1,
         _ => 0,
     };
-    if rank(&current) < rank(&settings.permissions) {
-        settings.permissions = current;
+    if rank(permissions) < rank(&settings.permissions) {
+        settings.permissions = permissions.to_owned();
     }
+    let current = references
+        .iter()
+        .map(|r| crate::model::folder_key(r))
+        .collect::<Vec<_>>();
+    settings
+        .references
+        .retain(|r| current.contains(&crate::model::folder_key(r)));
     settings
 }
 impl Companion {
@@ -589,15 +595,16 @@ async fn session(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
 }
 async fn snapshot(State(c): State<Arc<Companion>>, headers: HeaderMap) -> Reply {
     let device = c.device(&headers)?;
-    let (engine, key, settings) = (
+    let (engine, settings, key) = (
         c.engine.clone(),
-        draft_key(&device),
         effective(&device, &c.engine),
+        draft_key(&device),
     );
-    let mut state = crate::server::blocking(move || {
-        engine.state_for(settings, Some(&key), crate::engine::RECENT_MESSAGES)
-    })
-    .await?;
+    // Snapshot assembly reads SQLite and probes CLI launchers; keep it off async workers.
+    let mut state =
+        tokio::task::spawn_blocking(move || engine.state_for(settings, Some(&key), true))
+            .await
+            .map_err(anyhow::Error::from)??;
     let own = state["job"]["request_id"]
         .as_str()
         .is_some_and(|r| r.starts_with(&format!("phone:{}:", device.id)));
@@ -659,19 +666,21 @@ async fn start(
     }
     let mut settings = effective(&device, &c.engine);
     settings.validate()?;
-    let engine = c.engine.clone();
-    let job = crate::server::blocking(move || {
+    let (engine, key) = (c.engine.clone(), draft_key(&device));
+    let request_id = format!("phone:{}:{}", device.id, input.request_id);
+    let job = tokio::task::spawn_blocking(move || {
         engine.start_for(
             input.request,
-            format!("phone:{}:{}", device.id, input.request_id),
+            request_id,
             settings,
-            Some(&draft_key(&device)),
+            Some(&key),
             &input.attachments,
             crate::model::EvidenceMode::Compact,
             false,
         )
     })
-    .await?;
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(Json(json!(job)))
 }
 async fn cancel(
@@ -705,9 +714,9 @@ async fn read_file(
     Json(input): Json<File>,
 ) -> Reply {
     let device = c.device(&headers)?;
-    let granted = effective(&device, &c.engine);
     let mut profiles = c.engine.settings.lock().unwrap().agent_profiles.clone();
-    profiles.extend(device.settings.agent_profiles);
+    profiles.extend(device.settings.agent_profiles.clone());
+    let granted = effective(&device, &c.engine);
     let preview = tokio::task::spawn_blocking(move || {
         crate::files::read(
             &granted.folder,
@@ -915,6 +924,25 @@ mod tests {
         assert!(p.can_complete("pending", 99));
         assert!(!p.can_complete("wrong", 99));
         assert!(!p.can_complete("pending", 100));
+    }
+    #[test]
+    fn device_grant_follows_host_reductions_without_widening() {
+        let mut granted = Settings::default();
+        granted.permissions = "all".into();
+        granted.references = vec!["C:\\Docs".into(), "C:\\Specs".into()];
+        let capped = cap_grant(&granted, "coder", &["c:/docs".into(), "C:\\New".into()]);
+        assert_eq!(capped.permissions, "coder");
+        // On Windows folder keys ignore case and separators; elsewhere paths are exact.
+        let kept = if cfg!(windows) {
+            vec!["C:\\Docs".to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(capped.references, kept);
+        granted.permissions = "standard".into();
+        let capped = cap_grant(&granted, "all", &granted.references.clone());
+        assert_eq!(capped.permissions, "standard");
+        assert_eq!(capped.references, granted.references);
     }
     #[test]
     fn origins_cannot_downgrade_remote_transport_or_hide_credentials() {

@@ -6,13 +6,9 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
 pub struct Store(pub Mutex<Connection>);
-/// Raise this with a migration step in `open` when a stored shape changes.
 const SCHEMA: i64 = 1;
-/// Finished jobs per project that keep their full progress log.
-const DETAILED_JOBS: i64 = 20;
-const IDLE_EVENTS: i64 = 5000;
-/// Copy of the database from before progress was first removed.
 const BACKUP: &str = "council-backup.sqlite3";
+const IDLE_EVENTS: i64 = 5000;
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)?;
@@ -27,11 +23,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,folder TEXT NOT NULL,value TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS message_folder ON messages(folder,id);
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,folder TEXT NOT NULL,request_id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,value TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS job_folder ON jobs(folder);
+            CREATE INDEX IF NOT EXISTS job_status ON jobs(status);
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,value TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS event_job ON events(json_extract(value,'$.job'),id);
-            CREATE INDEX IF NOT EXISTS event_companion ON events(json_extract(value,'$.job'),json_extract(value,'$.kind'),json_extract(value,'$.agent'),id);
-            CREATE INDEX IF NOT EXISTS job_folder ON jobs(folder);
-            CREATE INDEX IF NOT EXISTS job_status ON jobs(status);")?;
+            CREATE INDEX IF NOT EXISTS event_companion ON events(json_extract(value,'$.job'),json_extract(value,'$.kind'),json_extract(value,'$.agent'),id);")?;
         db.pragma_update(None, "user_version", SCHEMA)?;
         let store = Self(Mutex::new(db));
         if store.get("settings")?.is_none() {
@@ -76,64 +72,13 @@ impl Store {
             store.put("settings", &serde_json::to_value(&settings)?)?;
         }
         // A lost process is interrupted, never silently relaunched after a crash.
-        for mut job in store.running_jobs()? {
+        let mut jobs = store.running_jobs()?;
+        for job in &mut jobs {
             job.status = "interrupted".into();
-            store.update_job(&job)?;
+            store.update_job(job)?;
         }
+        store.prune_events(root)?;
         Ok(store)
-    }
-    /// Drops progress that no view shows: notes, tool steps and message copies of
-    /// older finished jobs, and old quota readings. Conversations, reports, jobs
-    /// and the token, review and phase events stay. The first cleanup saves a copy
-    /// of the database; without that copy nothing is deleted. Deletes in small
-    /// steps, so a long log cannot hold up the engine.
-    pub fn trim_progress(&self, root: &Path) -> Result<()> {
-        for (old, keep) in [
-            (
-                "SELECT id FROM events
-                    WHERE json_extract(value,'$.job') IN (SELECT id FROM (
-                        SELECT id,ROW_NUMBER() OVER (PARTITION BY folder ORDER BY rowid DESC) AS age FROM jobs
-                    ) WHERE age>?1)
-                    AND json_extract(value,'$.kind') IN ('note','tool','message') LIMIT 500",
-                DETAILED_JOBS,
-            ),
-            (
-                "SELECT id FROM events
-                    WHERE json_extract(value,'$.job')=''
-                    AND id<(SELECT MAX(id) FROM events)-?1 LIMIT 500",
-                IDLE_EVENTS,
-            ),
-        ] {
-            let found: bool =
-                self.0
-                    .lock()
-                    .unwrap()
-                    .query_row(&format!("SELECT EXISTS({old})"), [keep], |r| r.get(0))?;
-            if !found {
-                continue;
-            }
-            self.back_up_once(root)?;
-            let delete = format!("DELETE FROM events WHERE id IN ({old})");
-            while self.0.lock().unwrap().execute(&delete, [keep])? > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-        Ok(())
-    }
-    fn back_up_once(&self, root: &Path) -> Result<()> {
-        const DONE: &str = "progress-backup";
-        if self.get(DONE)?.is_some() {
-            return Ok(());
-        }
-        let partial = root.join("council-backup.partial");
-        if partial.exists() {
-            std::fs::remove_file(&partial)?;
-        }
-        // A separate connection reads a snapshot while the engine keeps working.
-        Connection::open(root.join("council.sqlite3"))?
-            .execute("VACUUM INTO ?", [partial.to_string_lossy()])?;
-        std::fs::rename(&partial, root.join(BACKUP))?;
-        self.put(DONE, &json!(now()))
     }
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         let value: Option<String> = self
@@ -189,37 +134,55 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    /// The latest messages in order, and how many earlier ones were left out.
-    /// At least one message is returned even when it alone exceeds `max_bytes`.
-    pub fn messages(
+    /// The newest messages of a folder, oldest first, bounded by both count and
+    /// serialized size so long-lived projects keep `/state` and phone snapshots
+    /// small. Returns the messages and how many older ones were left out.
+    pub fn recent_messages(
         &self,
         folder: &str,
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<Message>, usize)> {
+        self.thread_messages(folder, "main", limit, max_bytes)
+    }
+    pub fn thread_messages(
+        &self,
+        folder: &str,
+        thread: &str,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Message>, usize)> {
         let db = self.0.lock().unwrap();
-        let key = folder_key(folder);
         let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM messages WHERE folder=?",
-            [&key],
+            "SELECT COUNT(*) FROM messages WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=?",
+            params![folder_key(folder), thread],
             |r| r.get(0),
         )?;
-        let mut query =
-            db.prepare("SELECT value FROM messages WHERE folder=? ORDER BY id DESC LIMIT ?")?;
-        let mut rows = query.query(params![key, limit as i64])?;
-        let mut recent = Vec::new();
+        let mut s = db.prepare("SELECT value FROM messages WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=? ORDER BY id DESC LIMIT ?")?;
+        let newest = s
+            .query_map(params![folder_key(folder), thread, limit as i64], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(s);
+        drop(db);
         let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            let value: String = row.get(0)?;
+        let mut kept = Vec::new();
+        for value in newest {
             bytes += value.len();
-            if bytes > max_bytes && !recent.is_empty() {
+            // Always keep the newest message, even when it alone exceeds the budget.
+            if bytes > max_bytes && !kept.is_empty() {
                 break;
             }
-            recent.push(serde_json::from_str(&value)?);
+            kept.push(value);
         }
-        recent.reverse();
-        let earlier = (total as usize).saturating_sub(recent.len());
-        Ok((recent, earlier))
+        let omitted = (total as usize).saturating_sub(kept.len());
+        kept.reverse();
+        let messages = kept
+            .into_iter()
+            .map(|s| Ok(serde_json::from_str(&s)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((messages, omitted))
     }
     pub fn message(&self, folder: &str, message: &Message) -> Result<()> {
         self.0.lock().unwrap().execute(
@@ -242,6 +205,7 @@ impl Store {
             ],
         )?;
         let message = Message {
+            thread: job.thread.clone(),
             role: "You".into(),
             text: job.request.clone(),
             report_summary: None,
@@ -252,6 +216,15 @@ impl Store {
             "INSERT INTO messages(folder,value) VALUES(?,?)",
             params![folder_key(&job.folder), serde_json::to_string(&message)?],
         )?;
+        for thread in &job.broadcast_threads {
+            let mut shared = message.clone();
+            shared.thread = thread.clone();
+            shared.stage = "shared-request".into();
+            tx.execute(
+                "INSERT INTO messages(folder,value) VALUES(?,?)",
+                params![folder_key(&job.folder), serde_json::to_string(&shared)?],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -262,28 +235,114 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn job_by_request(&self, request_id: &str) -> Result<Option<Job>> {
+    fn job_rows(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Job>> {
         let db = self.0.lock().unwrap();
-        let value: Option<String> = db
-            .query_row(
-                "SELECT value FROM jobs WHERE request_id=?",
-                [request_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        value
-            .map(|text| serde_json::from_str(&text).map_err(Into::into))
-            .transpose()
-    }
-    pub fn running_jobs(&self) -> Result<Vec<Job>> {
-        let db = self.0.lock().unwrap();
-        let mut s = db.prepare("SELECT value FROM jobs WHERE status='running'")?;
+        let mut s = db.prepare(sql)?;
         let rows = s
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map(params, |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .map(|s| Ok(serde_json::from_str(&s)?))
             .collect()
+    }
+    pub fn running_jobs(&self) -> Result<Vec<Job>> {
+        self.job_rows("SELECT value FROM jobs WHERE status='running'", [])
+    }
+    pub fn latest_job(&self, folder: &str) -> Result<Option<Job>> {
+        self.latest_thread_job(folder, "main")
+    }
+    pub fn latest_thread_job(&self, folder: &str, thread: &str) -> Result<Option<Job>> {
+        Ok(self
+            .job_rows(
+                "SELECT value FROM jobs WHERE folder=? AND COALESCE(json_extract(value,'$.thread'),'main')=? ORDER BY rowid DESC LIMIT 1",
+                params![folder_key(folder), thread],
+            )?
+            .pop())
+    }
+    pub fn job_by_request_id(&self, request_id: &str) -> Result<Option<Job>> {
+        Ok(self
+            .job_rows("SELECT value FROM jobs WHERE request_id=?", [request_id])?
+            .pop())
+    }
+    pub fn running_in(&self, folder: &str) -> Result<bool> {
+        self.running_in_thread(folder, "main")
+    }
+    pub fn running_in_thread(&self, folder: &str, thread: &str) -> Result<bool> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE folder=? AND status='running' AND COALESCE(json_extract(value,'$.thread'),'main')=?)",
+            params![folder_key(folder), thread],
+            |r| r.get(0),
+        )?)
+    }
+    /// Event retention. The newest jobs of each folder keep every event. Older,
+    /// finished jobs keep only the records that per-job usage, review outcome and
+    /// stage summaries are computed from; streamed notes, tool lines and other
+    /// bulky progress are deleted. Works in batches so the store lock is never
+    /// held for a full-table delete.
+    pub fn prune_events(&self, root: &Path) -> Result<usize> {
+        const KEEP_JOBS_PER_FOLDER: i64 = 20;
+        const BATCH: i64 = 2000;
+        let mut removed = 0;
+        loop {
+            let candidates: i64 = self.0.lock().unwrap().query_row(
+                "SELECT COUNT(*) FROM (SELECT e.id FROM events e JOIN (
+                    SELECT id FROM (SELECT id,status,ROW_NUMBER() OVER (PARTITION BY folder ORDER BY rowid DESC) AS n FROM jobs)
+                    WHERE n>? AND status!='running'
+                ) old ON json_extract(e.value,'$.job')=old.id
+                WHERE json_extract(e.value,'$.kind') NOT IN
+                    ('usage','review_verdict','workflow','phase','done','error','delegation_plan','task_merge','evidence_request') LIMIT 1)",
+                [KEEP_JOBS_PER_FOLDER], |row| row.get(0))?;
+            if candidates == 0 {
+                break;
+            }
+            self.back_up_once(root)?;
+            let n = self.0.lock().unwrap().execute(
+                "DELETE FROM events WHERE id IN (
+                    SELECT e.id FROM events e JOIN (
+                        SELECT id FROM (SELECT id,status,ROW_NUMBER() OVER (PARTITION BY folder ORDER BY rowid DESC) AS n FROM jobs)
+                        WHERE n>? AND status!='running'
+                    ) old ON json_extract(e.value,'$.job')=old.id
+                    WHERE json_extract(e.value,'$.kind') NOT IN
+                        ('usage','review_verdict','workflow','phase','done','error','delegation_plan','task_merge','evidence_request')
+                    LIMIT ?)",
+                params![KEEP_JOBS_PER_FOLDER, BATCH],
+            )?;
+            removed += n;
+            if (n as i64) < BATCH {
+                break;
+            }
+        }
+        loop {
+            let old: i64 = self.0.lock().unwrap().query_row(
+                "SELECT COUNT(*) FROM (SELECT id FROM events WHERE json_extract(value,'$.job')='' AND id<(SELECT MAX(id) FROM events)-? LIMIT 1)",
+                [IDLE_EVENTS], |row| row.get(0))?;
+            if old == 0 {
+                break;
+            }
+            self.back_up_once(root)?;
+            let n = self.0.lock().unwrap().execute(
+                "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE json_extract(value,'$.job')='' AND id<(SELECT MAX(id) FROM events)-? LIMIT ?)",
+                params![IDLE_EVENTS, BATCH],
+            )?;
+            removed += n;
+            if (n as i64) < BATCH {
+                break;
+            }
+        }
+        Ok(removed)
+    }
+    fn back_up_once(&self, root: &Path) -> Result<()> {
+        if self.get("progress-backup")?.is_some() {
+            return Ok(());
+        }
+        let partial = root.join("council-backup.partial");
+        if partial.exists() {
+            std::fs::remove_file(&partial)?;
+        }
+        Connection::open(root.join("council.sqlite3"))?
+            .execute("VACUUM INTO ?", [partial.to_string_lossy()])?;
+        std::fs::rename(&partial, root.join(BACKUP))?;
+        self.put("progress-backup", &json!(now()))
     }
     pub fn recent_jobs(&self, folder: &str, limit: usize) -> Result<Vec<Job>> {
         let db = self.0.lock().unwrap();
@@ -443,129 +502,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture_job(id: &str, folder: &str) -> Job {
-        Job {
-            id: id.into(),
-            folder: folder.into(),
-            request: format!("request {id}"),
-            files: Vec::new(),
-            evidence_mode: crate::model::EvidenceMode::Compact,
-            fresh_context: false,
-            setup_hash: String::new(),
-            baseline_hash: None,
-            baseline_skipped: None,
-            request_id: format!("request-{id}"),
-            status: "done".into(),
-            time: now(),
-        }
-    }
-    #[test]
-    fn recent_messages_are_bounded_and_report_what_is_left_out() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let store = Store::open(&root).unwrap();
-        for index in 0..10 {
-            store.accept(&fixture_job(&index.to_string(), "p")).unwrap();
-        }
-        let texts = |limit, bytes| {
-            let (messages, earlier) = store.messages("p", limit, bytes).unwrap();
-            (
-                messages.into_iter().map(|m| m.text).collect::<Vec<_>>(),
-                earlier,
-            )
-        };
-        assert_eq!(
-            texts(3, 1 << 20),
-            (
-                vec!["request 7".into(), "request 8".into(), "request 9".into()],
-                7
-            )
-        );
-        assert_eq!(texts(100, 1 << 20).1, 0);
-        assert_eq!(texts(100, 1), (vec!["request 9".into()], 9));
-        assert_eq!(store.messages("other", 3, 100).unwrap().1, 0);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn old_progress_is_trimmed_without_losing_conversations_or_measurements() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let store = Store::open(&root).unwrap();
-        let jobs = DETAILED_JOBS + 2;
-        for index in 0..jobs {
-            let job = fixture_job(&index.to_string(), "p");
-            store.accept(&job).unwrap();
-            for kind in ["note", "tool", "message", "usage", "phase"] {
-                store
-                    .event(Event {
-                        id: 0,
-                        job: job.id.clone(),
-                        folder: "p".into(),
-                        agent: "codex".into(),
-                        kind: kind.into(),
-                        text: "text".into(),
-                        stage: "work".into(),
-                        time: now(),
-                        data: json!({"input_tokens":1,"output_tokens":1}),
-                    })
-                    .unwrap();
-            }
-        }
-        // An older project with a single job is not affected by a busy one.
-        let other = fixture_job("other", "q");
-        store.accept(&other).unwrap();
-        let cursor = store.cursor().unwrap();
-        drop(store);
-        let store = Store::open(&root).unwrap();
-        // Without a backup nothing is deleted.
-        std::fs::create_dir_all(root.join(BACKUP).join("in-the-way")).unwrap();
-        assert!(store.trim_progress(&root).is_err());
-        assert_eq!(store.job_events("0").unwrap().len(), 5);
-        std::fs::remove_dir_all(root.join(BACKUP)).unwrap();
-        store.trim_progress(&root).unwrap();
-        let backup = |job: &str| -> i64 {
-            Connection::open(root.join(BACKUP))
-                .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM events WHERE json_extract(value,'$.job')=?",
-                    [job],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(backup("0"), 5);
-        assert_eq!(store.cursor().unwrap(), cursor);
-        assert_eq!(
-            store.messages("p", 100, 1 << 20).unwrap().0.len() as i64,
-            jobs
-        );
-        assert_eq!(store.job_events("0").unwrap().len(), 2);
-        assert_eq!(store.job_usage("0").unwrap()[0]["input_tokens"], 1);
-        assert_eq!(store.job_events("1").unwrap().len(), 2);
-        assert_eq!(store.job_events("2").unwrap().len(), 5);
-        assert!(store.job_by_request("request-0").unwrap().is_some());
-        // Later cleanups keep the first backup.
-        store.accept(&fixture_job("later", "p")).unwrap();
-        store.trim_progress(&root).unwrap();
-        assert_eq!(store.job_events("2").unwrap().len(), 2);
-        assert_eq!(backup("2"), 5);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn data_from_a_newer_app_is_left_untouched() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let store = Store::open(&root).unwrap();
-        store
-            .0
-            .lock()
-            .unwrap()
-            .pragma_update(None, "user_version", SCHEMA + 1)
-            .unwrap();
-        drop(store);
-        let error = Store::open(&root).err().unwrap().to_string();
-        assert!(error.contains("newer Agent Council"), "{error}");
-        std::fs::remove_dir_all(root).unwrap();
-    }
     #[test]
     fn delegation_outcomes_survive_later_rounds_and_restart() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -739,6 +675,159 @@ mod tests {
             .starts_with(std::env::temp_dir().canonicalize().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
     }
+    fn sample_job(id: &str, folder: &str, status: &str) -> Job {
+        Job {
+            id: id.into(),
+            folder: folder.into(),
+            thread: "main".into(),
+            request: format!("request {id}"),
+            broadcast_agents: Vec::new(),
+            broadcast_threads: Vec::new(),
+            desktop_mode: false,
+            files: Vec::new(),
+            evidence_mode: crate::model::EvidenceMode::Compact,
+            fresh_context: false,
+            setup_hash: String::new(),
+            baseline_hash: None,
+            baseline_skipped: None,
+            request_id: format!("req-{id}"),
+            status: status.into(),
+            time: now(),
+        }
+    }
+    fn sample_event(job: &str, kind: &str) -> Event {
+        Event {
+            id: 0,
+            job: job.into(),
+            folder: home(),
+            agent: "codex".into(),
+            kind: kind.into(),
+            text: "x".repeat(64),
+            stage: String::new(),
+            time: now(),
+            data: Value::Null,
+        }
+    }
+    #[test]
+    fn state_window_is_bounded_and_counts_omitted_messages() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let s = Store::open(&root).unwrap();
+        let folder = home();
+        for i in 0..50 {
+            let message = Message {
+                thread: "main".into(),
+                role: "codex".into(),
+                text: format!("{i}:{}", "y".repeat(100)),
+                report_summary: None,
+                stage: String::new(),
+                time: now(),
+            };
+            s.message(&folder, &message).unwrap();
+        }
+        let (messages, omitted) = s.recent_messages(&folder, 10, usize::MAX).unwrap();
+        assert_eq!((messages.len(), omitted), (10, 40));
+        assert!(messages[0].text.starts_with("40:") && messages[9].text.starts_with("49:"));
+        // The byte budget trims oldest-first but always keeps the newest message.
+        let newest_two_bytes = messages[8..]
+            .iter()
+            .map(|message| serde_json::to_string(message).unwrap().len())
+            .sum::<usize>();
+        let (messages, omitted) = s.recent_messages(&folder, 10, newest_two_bytes).unwrap();
+        assert_eq!((messages.len(), omitted), (2, 48));
+        let (messages, _) = s.recent_messages(&folder, 10, 1).unwrap();
+        assert!(messages.len() == 1 && messages[0].text.starts_with("49:"));
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn conversations_keep_messages_and_running_jobs_separate() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let s = Store::open(&root).unwrap();
+        let folder = home();
+        let mut main = sample_job("main", &folder, "running");
+        main.request = "Implement feature".into();
+        s.accept(&main).unwrap();
+        let mut review = sample_job("review", &folder, "running");
+        review.thread = "review2".into();
+        review.request = "What did the lead say?".into();
+        s.accept(&review).unwrap();
+        assert_eq!(s.latest_job(&folder).unwrap().unwrap().id, "main");
+        assert_eq!(
+            s.latest_thread_job(&folder, "review2").unwrap().unwrap().id,
+            "review"
+        );
+        assert!(s.running_in_thread(&folder, "main").unwrap());
+        assert!(s.running_in_thread(&folder, "review2").unwrap());
+        assert!(!s.running_in_thread(&folder, "review3").unwrap());
+        assert_eq!(
+            s.recent_messages(&folder, 10, usize::MAX).unwrap().0[0].text,
+            "Implement feature"
+        );
+        assert_eq!(
+            s.thread_messages(&folder, "review2", 10, usize::MAX)
+                .unwrap()
+                .0[0]
+                .text,
+            "What did the lead say?"
+        );
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn newer_database_schema_is_not_modified() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Connection::open(root.join("council.sqlite3")).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA + 1).unwrap();
+        drop(db);
+        assert!(Store::open(&root).is_err());
+        let db = Connection::open(root.join("council.sqlite3")).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA + 1);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn prune_keeps_recent_jobs_whole_and_summaries_of_old_jobs() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let s = Store::open(&root).unwrap();
+        let folder = home();
+        for i in 0..22 {
+            let id = format!("j{i:02}");
+            s.accept(&sample_job(
+                &id,
+                &folder,
+                if i == 0 { "running" } else { "done" },
+            ))
+            .unwrap();
+            for kind in ["note", "tool", "usage", "phase", "done"] {
+                s.event(sample_event(&id, kind)).unwrap();
+            }
+        }
+        let latest = s.latest_job(&folder).unwrap().unwrap();
+        assert_eq!(latest.id, "j21");
+        assert!(s.running_in(&folder).unwrap());
+        assert_eq!(s.job_by_request_id("req-j05").unwrap().unwrap().id, "j05");
+        // j00 is oldest but still running; only j01 falls outside the newest 20.
+        assert!(!root.join(BACKUP).exists());
+        assert_eq!(s.prune_events(&root).unwrap(), 2);
+        assert!(root.join(BACKUP).exists());
+        assert_eq!(s.prune_events(&root).unwrap(), 0);
+        let kinds = |job: &str| {
+            s.job_events(job)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds("j01"), ["usage", "phase", "done"]);
+        assert_eq!(kinds("j00").len(), 5);
+        assert_eq!(kinds("j02").len(), 5);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn interrupted_jobs_and_cursor_survive_restart() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -747,7 +836,11 @@ mod tests {
             let job = Job {
                 id: "a".into(),
                 folder: home(),
+                thread: "main".into(),
                 request: "hello".into(),
+                broadcast_agents: Vec::new(),
+                broadcast_threads: Vec::new(),
+                desktop_mode: false,
                 files: Vec::new(),
                 evidence_mode: crate::model::EvidenceMode::Compact,
                 fresh_context: false,
@@ -760,7 +853,10 @@ mod tests {
             };
             s.accept(&job).unwrap();
             assert!(s.accept(&job).is_err());
-            assert_eq!(s.messages(&home(), 10, 1000).unwrap().0.len(), 1);
+            assert_eq!(
+                s.recent_messages(&home(), 10, usize::MAX).unwrap().0.len(),
+                1
+            );
             s.event(Event {
                 id: 0,
                 job: "a".into(),
@@ -775,10 +871,8 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&root).unwrap();
-        assert_eq!(
-            s.job_by_request("req1").unwrap().unwrap().status,
-            "interrupted"
-        );
+        assert_eq!(s.job_by_id("a").unwrap().unwrap().status, "interrupted");
+        assert!(!s.running_in(&home()).unwrap());
         assert_eq!(s.events(0).unwrap()[0].id, 1);
         assert!(s.events(1).unwrap().is_empty());
         drop(s);
@@ -806,7 +900,14 @@ mod tests {
         assert!(settings.references.is_empty());
         store.import_chat(&root, &folder).unwrap();
         store.import_chat(&root, &folder).unwrap();
-        assert_eq!(store.messages(&folder, 10, 1000).unwrap().0.len(), 1);
+        assert_eq!(
+            store
+                .recent_messages(&folder, 10, usize::MAX)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
         assert_eq!(
             store
                 .get(&format!("draft:{}", folder_key(&folder)))

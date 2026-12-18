@@ -331,6 +331,7 @@ small {
 .markdown a {
   color: #6363a4;
   text-decoration: none;
+  cursor: pointer;
 }
 .markdown a svg {
   margin-left: 3px;
@@ -389,6 +390,12 @@ small {
 }
 .markdown th {
   background: #f5f6fa;
+}
+.phone-omitted {
+  margin: 0 0 12px;
+  text-align: center;
+  font-size: 12px;
+  color: #8b90a0;
 }
 .phone-empty {
   text-align: center;

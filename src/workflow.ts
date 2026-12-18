@@ -1,4 +1,5 @@
 import type { Activity, Job, Settings } from "./types";
+import { terminalPhases } from "./agent-outcome";
 
 const order = [
   "work",
@@ -45,10 +46,10 @@ export function workflowProgress(
       .map((e) => [e.agent, e.text]),
   );
   const taskPhases = assignments.map((s) => current.filter((e) => e.kind === "phase" && e.stage === s).at(-1)?.text);
-  const completed = stage === "delegation" ? taskPhases.filter((s) => ["Done", "Failed", "Not applied"].includes(s || "")).length : members.filter((a) =>
-    ["Done", "Failed"].includes(latest.get(a) || ""),
+  const completed = stage === "delegation" ? taskPhases.filter((s) => terminalPhases.includes(s || "")).length : members.filter((a) =>
+    terminalPhases.includes(latest.get(a) || ""),
   ).length;
-  const failed = stage === "delegation" ? taskPhases.filter((s) => s === "Failed").length : members.filter((a) => latest.get(a) === "Failed").length;
+  const failed = stage === "delegation" ? taskPhases.filter((s) => s === "Failed" || s === "Blocked").length : members.filter((a) => ["Failed", "Blocked"].includes(latest.get(a) || "")).length;
   const observed = new Set(
     current
       .filter((e) => ["workflow", "phase"].includes(e.kind))

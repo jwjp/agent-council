@@ -88,6 +88,7 @@ export interface Settings {
   draft: string;
 }
 export interface Message {
+  thread?: string;
   role: string;
   text: string;
   report_summary?: string;
@@ -97,7 +98,11 @@ export interface Message {
 export interface Job {
   id: string;
   folder: string;
+  thread?: string;
   request: string;
+  broadcast_agents?: string[];
+  broadcast_threads?: string[];
+  desktop_mode?: boolean;
   files?: string[];
   evidence_mode?: "compact" | "repeat";
   fresh_context?: boolean;
@@ -120,11 +125,12 @@ export interface Activity {
   data: unknown;
 }
 export interface Snapshot {
+  thread?: string;
   project_available?: boolean;
   settings: Settings;
   messages: Message[];
-  /** Messages before the ones in this snapshot. */
-  earlier_messages?: number;
+  /** Older stored messages left out of this bounded snapshot. */
+  messages_omitted?: number;
   agents: { id: Agent; installed: boolean }[];
   agent_labels?: AgentLabels;
   job: Job | null;

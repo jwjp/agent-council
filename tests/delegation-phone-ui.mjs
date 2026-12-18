@@ -171,6 +171,21 @@ try {
   writeFileSync(join(project, "release-parallel.txt"), "continue");
   await expect(plan).toContainText("Codex · Applied", { timeout: 15000 });
   await expect.poll(() => existsSync(join(project, "PARALLEL_C.md"))).toBe(true);
+  await expect.poll(async () => (await local("/state")).job.status).toBe("done");
+  rmSync(join(project, "release-parallel.txt"), { force: true });
+  await page.locator(".phone-composer textarea").fill("DELEGATE_PARALLEL_BLOCKED");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect(plan).toContainText("Codex · Running", { timeout: 15000 });
+  writeFileSync(join(project, "release-parallel.txt"), "continue");
+  await expect(plan).toContainText("Grok · Blocked", { timeout: 15000 });
+  await expect(plan).toContainText("Codex · Stopped");
+  await page.locator(".phone-tabs button").filter({hasText:"Codex"}).click();
+  await expect(page.locator(".phone-conversation")).toContainText("Stopped because task 1");
+  await expect(page.locator(".phone-message[role=status] strong")).toBeInViewport();
+  await page.reload();
+  await page.locator(".phone-tabs button").filter({hasText:"Codex"}).click();
+  await expect(page.locator(".phone-conversation")).toContainText("Stopped because task 1");
+  await page.screenshot({ path: ".runtime-test/phone-delegation-blocked.png" });
   assert.deepEqual(errors, []);
   console.log(
     "PASS embedded phone delegation pairing, worker progress, reload recovery, bounded layout and actual fixture file changes",

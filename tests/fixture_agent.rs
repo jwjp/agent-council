@@ -47,10 +47,18 @@ fn main(){
   return;
  }
  if grok_alias {fs::write("wrong-provider.txt","Grok ran in place of Cursor").unwrap();std::process::exit(4);}
- let mut prompt=String::new();if ["codex","claude","gemini"].contains(&name.as_str()){use std::io::Read;std::io::stdin().read_to_string(&mut prompt).unwrap();}else{prompt=args.last().cloned().unwrap_or_default();}
- if let Some(i)=args.iter().position(|a|a=="--prompt-file"){prompt=fs::read_to_string(&args[i+1]).unwrap();fs::write("long-grok.txt",&prompt).unwrap();}
- if args.iter().any(|a|a=="--input-format"){use std::io::Read;prompt.clear();std::io::stdin().read_to_string(&mut prompt).unwrap();fs::write("long-agy.txt",&prompt).unwrap();}
+ let mut prompt=String::new();if ["codex","claude","gemini"].contains(&name.as_str())||(name=="agy"&&!args.iter().any(|a|a=="--print"||a=="-p")){use std::io::Read;std::io::stdin().read_to_string(&mut prompt).unwrap();}else if let Some(i)=args.iter().position(|a|a=="--prompt-file"){prompt=fs::read_to_string(&args[i+1]).unwrap();}else{prompt=args.last().cloned().unwrap_or_default();}
  if prompt.contains("<delegation_planner>") {
+  if prompt.contains("<request>CONTEXT_OPTIONS</request>") {
+   respond(&name,r#"{"action":"question","summary":"Choose: ① SQLite persistence ② API extensions ③ deployment stability.","tasks":[]}"#);return;
+  }
+  if prompt.contains("<request>CONTEXT_ALL</request>") {
+   let history = prompt.split("<history>").nth(1).unwrap_or("").split("</history>").next().unwrap_or("");
+   let result = if history.contains("① SQLite persistence ② API extensions ③ deployment stability") {
+    r#"{"action":"answer","summary":"All three prior options are available in history.","tasks":[]}"#
+   } else {r#"{"action":"question","summary":"Previous numbered options are absent from this request context.","tasks":[]}"#};
+   respond(&name,result);return;
+  }
   let action = if prompt.contains("<request>DELEGATE_ANSWER</request>") {"answer"} else if prompt.contains("<request>DELEGATE_QUESTION</request>") {"question"} else if prompt.contains("<request>DELEGATE_DIRECT</request>") {"direct"} else {"delegate"};
   let result = if prompt.contains("<request>DELEGATE_PARALLEL") {
    r#"{"action":"delegate","summary":"Independent files in parallel","tasks":[{"agent":"grok","instruction":"Write parallel A","files":["PARALLEL_A.md"],"depends_on":[]},{"agent":"codex","instruction":"Write parallel B","files":["PARALLEL_B.md"],"depends_on":[]},{"agent":"grok","instruction":"Write parallel C","files":["PARALLEL_C.md"],"depends_on":[1,2]}]}"#.to_string()
@@ -63,6 +71,10 @@ fn main(){
  if prompt.contains("<delegated_task>") {
   // Full access for the lead must not bypass a worker's standard approval policy.
   assert!(args.iter().any(|a| a == "acceptEdits" || a == "workspace-write"));
+  if prompt.contains("<request>DELEGATE_ENV</request>") {
+   assert!(prompt.contains("<test_runtime>") && prompt.contains("pytest_argv") && prompt.contains(".venv"));
+   assert!(!std::path::Path::new(".venv").exists(), "Do not copy or share a writable venv inside the worker copy");
+  }
   if prompt.contains("<request>DELEGATE_PARALLEL") {
    let gate = fs::read_to_string("fixture-gate-path.txt").unwrap();
    let gate = std::path::Path::new(&gate);
@@ -75,6 +87,11 @@ fn main(){
     let name = if name == "grok" {"A"} else {"B"};
     fs::write(gate.join(format!("parallel-{name}-started.txt")),env::current_dir().unwrap().display().to_string()).unwrap();
     for _ in 0..600 { if gate.join("release-parallel.txt").exists(){break;} std::thread::sleep(Duration::from_millis(50)); }
+    if prompt.contains("<request>DELEGATE_PARALLEL_BLOCKED</request>") {
+     if name == "A" {respond("grok", "BLOCKED\nFixture test dependency could not be used; no changes applied.");return;}
+     // No final response: the host must explain this peer's cancellation itself.
+     std::thread::sleep(Duration::from_secs(60));return;
+    }
     if name == "B" { fs::write(gate.join("parallel-B-finished.txt"), "finished").unwrap(); }
     if prompt.contains("<request>DELEGATE_PARALLEL_FAIL</request>") && name == "B" {std::process::exit(3);}
     fs::write(format!("PARALLEL_{name}.md"),format!("Worker {name}\r\n")).unwrap();
@@ -94,6 +111,7 @@ fn main(){
   respond(&name,"IMPLEMENTED\nAssigned file updated and inspected."); return;
  }
  if prompt.contains("<delegation_results>") {
+  if prompt.contains("A worker could not complete:") {respond(&name,"ANSWER\nDelegation stopped. Some work was blocked or not applied; inspect worker errors and retained copies for recovery.");return;}
   respond(&name,"IMPLEMENTED\nWorker results checked by the lead; Grok changed README.md and Codex verified it."); return;
  }
  if prompt.contains("<request>DELEGATE_DIRECT</request>") && prompt.contains("Execute the original requested changes") {
@@ -127,12 +145,85 @@ fn main(){
   let child=std::process::Command::new(&args[0]).arg("--child").spawn().unwrap();
   fs::write("fixture-pids.txt",format!("{}\n{}",std::process::id(),child.id())).unwrap();std::thread::sleep(Duration::from_secs(90));
  }
+ if prompt.contains("<request>PARALLEL_CONTEXT</request>") {
+  assert!(prompt.contains("<other_conversations>") && prompt.contains("Fixture result"), "Parallel conversations must receive the latest main answer");
+  assert!(prompt.contains("Other conversations may contain work still in progress"), "Parallel questions must retain cross-pane context");
+  respond(&name, "ANSWER\nThe main answer was available for independent inspection.");return;
+ }
+ if name == "codex" && prompt.contains("<request>PANE_TOOL_PROGRESS</request>") {
+  use std::io::Write;
+  println!(r#"{{"type":"item.started","item":{{"type":"command_execution","command":"fixture"}}}}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(1800));
+  respond(&name, "ANSWER\nTool progress completed.");return;
+ }
+ if name == "grok" && prompt.contains("<request>PANE_STREAM_MARKDOWN</request>") {
+  use std::io::Write;
+  println!("{}", r#"{"type":"text","data":"ANSWER\n## 실시간 확인\n\n첫 문장을 살펴봤습니다. "}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(1500));
+  println!("{}", r#"{"type":"text","data":"\n\n두 번째 문단에서는 `코드`와 근거를 함께 확인했습니다. 이 답변은 실제로 도착한 내용만 보여줍니다."}"#);
+  std::io::stdout().flush().unwrap();
+  std::thread::sleep(Duration::from_millis(2200));
+  println!("{}", r#"{"type":"end","usage":{"input_tokens":12,"output_tokens":24}}"#);
+  return;
+ }
+ if prompt.contains("<request>PANE_EDIT</request>") {
+  assert!(prompt.contains("independent working copy"));
+  fs::write("pane-edit.txt", format!("edited by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nEdited pane-edit.txt in my working copy.");return;
+ }
+ if prompt.contains("<request>BROADCAST_EDIT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   assert!(std::path::Path::new(".agent-council-proposals/main/broadcast-edit.txt").is_file());
+   assert!(std::path::Path::new(".agent-council-proposals/review2/broadcast-edit.txt").is_file());
+   fs::write("broadcast-edit.txt", "integrated by main").unwrap();
+   respond(&name, "IMPLEMENTED\nIntegrated separate proposals and checked broadcast-edit.txt.");return;
+  }
+  assert!(prompt.contains("Handle the request independently"));
+  fs::write("broadcast-edit.txt", format!("proposal by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nProposed broadcast-edit.txt in my own copy.");return;
+ }
+ if prompt.contains("<request>BROADCAST_ANALYZE</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   assert!(prompt.contains("No proposal changed a file"));
+   respond(&name, "ANSWER\nCombined the independent analyses without changing files.");return;
+  }
+  assert!(prompt.contains("For questions or analysis, inspect and answer without editing"));
+  if name == "codex" {
+   respond(&name, "ANSWER\nRead the project.ANSWER\nInspected the project without changing files.");return;
+  }
+  respond(&name, "ANSWER\nInspected the project without changing files.");return;
+ }
+ if prompt.contains("<request>BROADCAST_WAIT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   respond(&name, "ANSWER\nCombined the completed proposals.");return;
+  }
+  if name == "grok" { std::thread::sleep(Duration::from_millis(3000)); }
+  respond(&name, "ANSWER\nFinished the independent proposal.");return;
+ }
+ if prompt.contains("<request>BROADCAST_CONFLICT</request>") {
+  if prompt.contains("Three or fewer agents independently attempted") {
+   fs::write("broadcast-edit.txt", "main integrated proposal").unwrap();
+   respond(&name, "IMPLEMENTED\nPrepared an integrated file.");return;
+  }
+  let gate = fs::read_to_string("fixture-gate-path.txt").unwrap();
+  fs::write(std::path::Path::new(&gate).join(format!("broadcast-{name}-started.txt")), "started").unwrap();
+  for _ in 0..200 { if std::path::Path::new(&gate).join("release-broadcast.txt").exists() { break; } std::thread::sleep(Duration::from_millis(50)); }
+  fs::write("broadcast-edit.txt", format!("proposal by {name}")).unwrap();
+  respond(&name, "IMPLEMENTED\nPrepared a proposal.");return;
+ }
  if prompt.contains("<request>EVIDENCE_RANGE</request>") && name=="claude" && prompt.contains("For inspection or questions") {
   fs::write("evidence-target.txt", "line one\nline two\n").unwrap();respond(&name,"IMPLEMENTED\nUpdated evidence-target.txt.");return;
  }
  if prompt.contains("<request>MEASURE_EVIDENCE</request>") && name=="claude" && prompt.contains("For inspection or questions") {
   assert!(prompt.contains("<history></history>"));
   fs::write("measure.txt", "after\n".repeat(250)).unwrap();respond(&name,"IMPLEMENTED\nUpdated measure.txt.");return;
+ }
+ if prompt.contains("<request>MEASURE_EVIDENCE</request>") && (prompt.contains("Compare all opinions") || prompt.contains("Write one final")) {
+  assert!(prompt.contains("Do not read files or run tools/tests again"));
+  assert!(prompt.contains("measure.txt"), "Keep observed changed paths in downstream evidence");
+  assert!(!prompt.contains("<working_tree_evidence>"), "Do not append a second full patch in the compact final report");
  }
  if prompt.contains("<request>EVIDENCE_RANGE</request>") && name=="codex" && prompt.contains("Independently evaluate") {
   respond(&name,"NEED_EVIDENCE {\"path\":\"evidence-target.txt\",\"start_line\":2,\"end_line\":2}");return;

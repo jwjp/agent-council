@@ -15,14 +15,15 @@ export default defineConfig({
     {
       name: "local-runtime-bridge",
       configureServer(server) {
+        const localOrigin = `http://127.0.0.1:${server.config.server.port ?? 1420}`;
         server.middlewares.use("/__council/runtime", async (req, res) => {
           res.setHeader("Content-Type", "application/json");
           res.setHeader("Cache-Control", "no-store");
           if (
             req.method !== "GET" ||
-            req.headers.host !== "127.0.0.1:1420" ||
+            req.headers.host !== new URL(localOrigin).host ||
             (req.headers.origin &&
-              req.headers.origin !== "http://127.0.0.1:1420") ||
+              req.headers.origin !== localOrigin) ||
             req.headers["sec-fetch-site"] === "cross-site"
           ) {
             res.statusCode = 403;
@@ -90,6 +91,8 @@ export default defineConfig({
     },
   ],
   clearScreen: false,
+  // Generated/test workspaces contain unrelated HTML; scan only the app entries.
+  optimizeDeps: { entries: ["index.html", "companion/index.html"] },
   server: { port: 1420, strictPort: true },
   build: {
     outDir: "web-dist",

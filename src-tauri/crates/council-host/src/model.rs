@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -238,17 +239,26 @@ pub fn draft_storage_key(folder: &str) -> anyhow::Result<String> {
                     .any(|p| matches!(p, std::path::Component::ParentDir)),
                 "Invalid draft folder."
             );
-            let normalized = Path::new(folder).components().collect::<PathBuf>();
-            let mut parent = normalized.as_path();
-            while !parent.exists() {
-                parent = parent
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid draft folder."))?;
+            let path = Path::new(folder);
+            let mut ancestor = path.parent().context("Invalid draft folder")?;
+            loop {
+                match canonical(ancestor.to_str().context("Invalid draft folder")?) {
+                    Ok(base) => {
+                        break Path::new(&base)
+                            .join(path.strip_prefix(ancestor)?)
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        ancestor = ancestor.parent().context("Invalid draft folder")?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Path::new(&canonical(&parent.to_string_lossy())?)
-                .join(normalized.strip_prefix(parent)?)
-                .to_string_lossy()
-                .into_owned()
         }
         Err(error) => return Err(error),
     };
@@ -274,18 +284,20 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn draft_identity_survives_removal_through_symlinked_parent() {
-        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let actual = root.join("actual");
-        let alias = root.join("alias");
-        std::fs::create_dir_all(actual.join("project")).unwrap();
-        std::os::unix::fs::symlink(&actual, &alias).unwrap();
-        let project = alias.join("project");
+    fn draft_identity_preserves_symlinked_parent_after_project_removal() {
+        let root =
+            std::env::temp_dir().join(format!("council-draft-test-{}", uuid::Uuid::new_v4()));
+        let real = root.join("real");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        let project = root.join("alias/project");
+        std::fs::create_dir(&project).unwrap();
         let key = draft_storage_key(project.to_str().unwrap()).unwrap();
-        std::fs::remove_dir(actual.join("project")).unwrap();
+        std::fs::remove_dir(real.join("project")).unwrap();
         assert_eq!(draft_storage_key(project.to_str().unwrap()).unwrap(), key);
-        std::fs::remove_file(&alias).unwrap();
-        std::fs::remove_dir(&actual).unwrap();
+        std::fs::remove_file(root.join("alias")).unwrap();
+        std::fs::remove_dir(&real).unwrap();
         std::fs::remove_dir(&root).unwrap();
     }
     #[test]

@@ -9,10 +9,84 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Longest CLI output line accepted, checked while the line is still being read.
+pub(crate) const MAX_CLI_LINE: usize = 4_000_000;
+/// Largest final answer kept from one CLI call. Longer output is cut at a
+/// character boundary and marked, so memory and the stored message stay bounded.
+pub(crate) const MAX_ANSWER: usize = 1_000_000;
+const MAX_PREVIEW: usize = 512_000;
+
+fn floor_char_boundary(text: &str, max: usize) -> usize {
+    if text.len() <= max {
+        return text.len();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Line reader that rejects an over-long line before buffering all of it.
+/// Partial input lives in `self`, so `next_line` is cancel-safe inside `select!`.
+pub(crate) struct BoundedLines<R> {
+    reader: R,
+    line: Vec<u8>,
+    limit: usize,
+}
+impl<R: tokio::io::AsyncBufRead + Unpin> BoundedLines<R> {
+    pub(crate) fn new(reader: R, limit: usize) -> Self {
+        Self {
+            reader,
+            line: Vec::new(),
+            limit,
+        }
+    }
+    pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                return if self.line.is_empty() {
+                    Ok(None)
+                } else {
+                    self.finish().map(Some)
+                };
+            }
+            let (used, complete) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            let room = self.limit.saturating_sub(self.line.len());
+            let content = if complete { used - 1 } else { used };
+            if content >= room {
+                // Drop what was read so a caller that keeps going does not reuse it.
+                self.line.clear();
+                self.reader.consume(used);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CLI output line exceeded limit",
+                ));
+            }
+            self.line.extend_from_slice(&available[..content]);
+            self.reader.consume(used);
+            if complete {
+                return self.finish().map(Some);
+            }
+        }
+    }
+    fn finish(&mut self) -> std::io::Result<String> {
+        let mut line = std::mem::take(&mut self.line);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        String::from_utf8(line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+}
 
 pub fn hidden(command: &mut Command) -> &mut Command {
     command.env("PATH", crate::platform::cli_path());
@@ -182,6 +256,100 @@ fn probe_cursor_identity(program: &Path) -> bool {
     let text = output.join().unwrap_or_default().to_ascii_lowercase();
     success && text.contains("cursor agent") && text.contains("cursor_api_key")
 }
+/// Grok prompts above this size go through `--prompt-file` instead of argv.
+const GROK_FILE_PROMPT: usize = 8_000;
+
+/// Largest prompt that can safely travel as one command-line argument:
+/// Windows limits the whole command line to 32,767 UTF-16 units, Linux limits a
+/// single argument to 128 KiB. Room is left for the executable and other flags.
+fn argv_prompt_fits(prompt: &str) -> bool {
+    if cfg!(windows) {
+        prompt.encode_utf16().count() + prompt.matches(['"', '\\']).count() <= 28_000
+    } else {
+        prompt.len() <= 120_000
+    }
+}
+
+/// A prompt written to a private temporary file for CLIs that read one.
+/// Removed when dropped, including on cancellation and errors.
+struct PromptFile(PathBuf);
+impl PromptFile {
+    fn write(prompt: &str) -> Result<Self> {
+        let dir = crate::model::data_dir().join("prompts");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        use std::io::Write;
+        let file_guard = Self(path);
+        file.write_all(prompt.as_bytes())?;
+        Ok(file_guard)
+    }
+}
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How a CLI receives its prompt for one launch.
+struct Launch {
+    args: Vec<String>,
+    /// Prompt file that must outlive the process (Grok `--prompt-file`).
+    _file: Option<PromptFile>,
+    /// Write the prompt to stdin instead of passing it as an argument.
+    stdin: bool,
+}
+
+fn launch_args(name: &str, prompt: &str, implement: bool, full: bool) -> Result<Launch> {
+    let mut list = args(name, prompt, implement, full);
+    let stdin = ["codex", "claude", "gemini"].contains(&name);
+    if name == "grok" && prompt.len() > GROK_FILE_PROMPT {
+        let file = PromptFile::write(prompt)?;
+        anyhow::ensure!(
+            list.len() >= 2 && list[list.len() - 2] == "--single",
+            "Unexpected Grok arguments."
+        );
+        list.truncate(list.len() - 2);
+        list.push("--prompt-file".into());
+        list.push(file.0.to_string_lossy().into_owned());
+        return Ok(Launch {
+            args: list,
+            _file: Some(file),
+            stdin,
+        });
+    }
+    if name == "agy" && !argv_prompt_fits(prompt) {
+        // Without `--print`, Antigravity reads the prompt from piped stdin and keeps
+        // the same stream-json output (verified with agy 1.5.24, 2026-12-04).
+        anyhow::ensure!(
+            list.len() >= 2 && list[list.len() - 2] == "--print",
+            "Unexpected Antigravity arguments."
+        );
+        list.truncate(list.len() - 2);
+        return Ok(Launch {
+            args: list,
+            _file: None,
+            stdin: true,
+        });
+    }
+    // Cursor Agent 2026.11.22 accepts a print-mode prompt only as an argument.
+    if name == "agent" {
+        anyhow::ensure!(
+            argv_prompt_fits(prompt),
+            "The request and its context ({} characters) are too long to pass to Cursor Agent on the command line. Shorten the request or selected files, or use a different agent for this role.",
+            prompt.chars().count()
+        );
+    }
+    Ok(Launch {
+        args: list,
+        _file: None,
+        stdin,
+    })
+}
+
 pub fn args(name: &str, prompt: &str, implement: bool, full: bool) -> Vec<String> {
     let mut args: Vec<&str> = match name {
         "codex" => {
@@ -319,13 +487,42 @@ pub struct Parsed {
     pub failed: bool,
     pub error: String,
     pub limits: Option<Value>,
+    pub truncated: bool,
 }
 impl Parsed {
+    fn append_answer(&mut self, part: &str) {
+        let room = MAX_ANSWER.saturating_sub(self.answer.len());
+        if part.len() > room {
+            self.truncated = true;
+        }
+        let end = floor_char_boundary(part, room);
+        self.answer.push_str(&part[..end]);
+        // Copy only a bounded prefix: cloning the whole answer per line is quadratic.
+        let end = floor_char_boundary(&self.answer, MAX_PREVIEW);
+        if self.preview.len() != end {
+            self.preview = self.answer[..end].to_owned();
+        }
+    }
+    fn cap_answer(&mut self) {
+        if self.answer.len() > MAX_ANSWER {
+            let end = floor_char_boundary(&self.answer, MAX_ANSWER);
+            self.answer.truncate(end);
+            self.truncated = true;
+        }
+    }
+    /// Appends a visible marker when the answer was cut. Call once, at the end.
+    pub fn finish_answer(&mut self) {
+        self.cap_answer();
+        if self.truncated {
+            self.answer.push_str(&format!(
+                "\n\n[Output truncated: this answer exceeded {MAX_ANSWER} bytes.]"
+            ));
+        }
+    }
     pub fn line(&mut self, name: &str, line: &str) -> Option<String> {
         if name == "agent" {
-            self.answer.push_str(line);
-            self.answer.push('\n');
-            self.preview = self.answer.clone();
+            self.append_answer(line);
+            self.append_answer("\n");
             return None;
         }
         let Ok(e) = serde_json::from_str::<Value>(line) else {
@@ -447,8 +644,7 @@ impl Parsed {
                         .as_str()
                         .or(e["data"]["text"].as_str())
                         .unwrap_or("");
-                    self.answer.push_str(part);
-                    self.preview = self.answer.clone();
+                    self.append_answer(part);
                 }
                 if kind == "end" {
                     usage = e["usage"].clone();
@@ -458,9 +654,9 @@ impl Parsed {
                 if kind == "message" && e["role"] == "assistant" {
                     if !e["delta"].as_bool().unwrap_or(false) {
                         self.answer.clear();
+                        self.truncated = false;
                     }
-                    self.answer.push_str(e["content"].as_str().unwrap_or(""));
-                    self.preview = self.answer.clone();
+                    self.append_answer(e["content"].as_str().unwrap_or(""));
                 }
                 if kind == "result" {
                     self.failed = e["status"] != "success";
@@ -489,134 +685,11 @@ impl Parsed {
         // Prevent malformed or exceptionally verbose provider output from exhausting memory.
         // Keep the beginning: tail slicing breaks sentences and Markdown links.
         // The final answer is retained separately from this bounded preview.
-        if self.preview.len() > 512000 {
+        if self.preview.len() > MAX_PREVIEW {
             self.preview = self.preview.chars().take(128000).collect();
         }
+        self.cap_answer();
         tool
-    }
-}
-
-const MAX_OUTPUT: usize = 4_000_000;
-
-/// Reads lines without buffering more than the limit while waiting for a newline.
-/// Only `fill_buf` awaits, so dropping `next` in a `select!` loses no input.
-pub(crate) struct Lines<R> {
-    reader: BufReader<R>,
-    line: Vec<u8>,
-    limit: usize,
-}
-impl<R: AsyncRead + Unpin> Lines<R> {
-    pub(crate) fn new(reader: R) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-            line: Vec::new(),
-            limit: MAX_OUTPUT,
-        }
-    }
-    pub(crate) async fn next(&mut self) -> Result<Option<String>> {
-        loop {
-            let available = self.reader.fill_buf().await?;
-            let end = available.iter().position(|byte| *byte == b'\n');
-            let used = end.map_or(available.len(), |index| index + 1);
-            anyhow::ensure!(
-                self.line.len() + used <= self.limit,
-                "CLI output line exceeded limit"
-            );
-            self.line.extend_from_slice(&available[..used]);
-            self.reader.consume(used);
-            if used == 0 && self.line.is_empty() {
-                return Ok(None);
-            }
-            if used == 0 || end.is_some() {
-                let mut line = String::from_utf8(std::mem::take(&mut self.line))?;
-                if line.ends_with('\n') {
-                    line.pop();
-                    if line.ends_with('\r') {
-                        line.pop();
-                    }
-                }
-                return Ok(Some(line));
-            }
-        }
-    }
-}
-
-/// Stops a child and everything it started when dropped. Pair with `own_group`.
-#[cfg(windows)]
-pub(crate) type TreeGuard = JobGuard;
-#[cfg(unix)]
-pub(crate) type TreeGuard = ProcessGroup;
-
-pub(crate) fn own_group(command: &mut Command) {
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(not(unix))]
-    let _ = command;
-}
-
-pub(crate) fn guard_tree(child: &tokio::process::Child) -> Result<TreeGuard> {
-    #[cfg(windows)]
-    return JobGuard::assign(child.raw_handle().context("Process handle missing")?);
-    #[cfg(unix)]
-    return Ok(ProcessGroup(
-        child.id().context("Process ID missing")? as i32
-    ));
-}
-
-/// Windows limits a whole command line to 32,767 UTF-16 units and Linux limits
-/// one argument to 128 KiB.
-fn exceeds_command_line(prompt: &str) -> bool {
-    if cfg!(windows) {
-        // Quotes and backslashes can double when they are escaped.
-        let escaped = prompt.matches(['"', '\\']).count();
-        prompt.encode_utf16().count() + escaped > 28_000
-    } else {
-        prompt.len() > 120_000
-    }
-}
-
-/// Holds one long prompt for a CLI that reads it from a file.
-struct PromptFile(PathBuf);
-impl PromptFile {
-    fn write(prompt: &str) -> Result<Self> {
-        let folder = crate::model::data_dir().join("prompts");
-        std::fs::create_dir_all(&folder)?;
-        let file = Self(folder.join(format!("{}.txt", uuid::Uuid::new_v4())));
-        std::fs::write(&file.0, prompt)?;
-        Ok(file)
-    }
-}
-impl Drop for PromptFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Replaces the trailing `flag prompt` pair for a prompt the command line cannot
-/// carry. Returns the arguments and what to send on stdin.
-fn long_prompt_args(
-    name: &str,
-    prompt: &str,
-    file: Option<&Path>,
-    implement: bool,
-    full: bool,
-) -> Result<(Vec<String>, String)> {
-    let mut args = args(name, "", implement, full);
-    match (name, file) {
-        ("grok", Some(file)) => {
-            args.truncate(args.len() - 2);
-            args.extend(["--prompt-file".into(), file.to_string_lossy().into_owned()]);
-            Ok((args, String::new()))
-        }
-        ("agy", _) => {
-            let print = args.len() - 2;
-            args.splice(print..print, ["--input-format".into(), "stream-json".into()]);
-            let message = json!({"event":"user","message":{"role":"user","content":prompt}});
-            Ok((args, format!("{message}\n")))
-        }
-        _ => anyhow::bail!(
-            "This request and its context are too long for this CLI's command line. Shorten the request, start with fresh context, or choose another agent."
-        ),
     }
 }
 
@@ -649,31 +722,29 @@ where
         );
         configure_profile(&mut command, name, config_dir);
     }
-    let on_stdin = ["codex", "claude", "gemini"].contains(&name);
-    let long = !on_stdin && exceeds_command_line(prompt);
-    let prompt_file = (long && name == "grok")
-        .then(|| PromptFile::write(prompt))
-        .transpose()?;
-    let (arguments, source) = if long {
-        let file = prompt_file.as_ref().map(|file| file.0.as_path());
-        long_prompt_args(name, prompt, file, implement, full)?
-    } else {
-        let source = if on_stdin { prompt } else { "" };
-        (args(name, prompt, implement, full), source.to_owned())
-    };
-    command.args(arguments);
+    let launch = launch_args(name, prompt, implement, full)?;
+    command.args(&launch.args);
     hidden(&mut command);
-    own_group(&mut command);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn()?;
-    let _guard = guard_tree(&child)?;
+    #[cfg(windows)]
+    let _guard = JobGuard::assign(child.raw_handle().context("Process handle missing")?)?;
+    #[cfg(unix)]
+    let _guard = ProcessGroup(child.id().context("Process ID missing")? as i32);
     let mut input = child.stdin.take().unwrap();
+    let source = if launch.stdin {
+        prompt.to_owned()
+    } else {
+        String::new()
+    };
     let writer = tokio::spawn(async move {
         let result = input.write_all(source.as_bytes()).await;
         let _ = input.shutdown().await;
         result
     });
-    let mut stdout = Lines::new(child.stdout.take().unwrap());
-    let mut stderr = Lines::new(child.stderr.take().unwrap());
+    let mut stdout = BoundedLines::new(BufReader::new(child.stdout.take().unwrap()), MAX_CLI_LINE);
+    let mut stderr = BoundedLines::new(BufReader::new(child.stderr.take().unwrap()), MAX_CLI_LINE);
     let mut parsed = Parsed::default();
     let mut output_open = true;
     let mut error_open = true;
@@ -690,13 +761,12 @@ where
             _=notes_tick.tick()=>{
                 if parsed.preview!=last_note&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
             },
-            line=stdout.next(),if output_open=>match line? {Some(line)=>{
+            line=stdout.next_line(),if output_open=>match line? {Some(line)=>{
                 if let Some(tool)=parsed.line(name,&line){emit("tool",&tool,Value::Null);}
-                anyhow::ensure!(parsed.answer.len()<=MAX_OUTPUT,"CLI answer exceeded limit");
                 if let Some(limits)=parsed.limits.take(){emit("limits","",limits);}
                 if last_note.is_empty()&&!parsed.preview.is_empty(){last_note=parsed.preview.clone();emit_note(&parsed.preview,&mut emit);}
             },None=>output_open=false},
-            line=stderr.next(),if error_open=>match line?{Some(line)=>{parsed.error.push_str(&line);parsed.error.push('\n');if parsed.error.len()>8000{parsed.error=parsed.error.chars().rev().take(4000).collect::<String>().chars().rev().collect();}},None=>error_open=false}
+            line=stderr.next_line(),if error_open=>match line?{Some(line)=>{parsed.error.push_str(&line);parsed.error.push('\n');if parsed.error.len()>8000{parsed.error=parsed.error.chars().rev().take(4000).collect::<String>().chars().rev().collect();}},None=>error_open=false}
         }}
         tokio::select!{status=child.wait()=>{anyhow::ensure!(status?.success(),"{}",if parsed.error.is_empty(){"CLI exited unsuccessfully"}else{&parsed.error});},_=cancel.cancelled()=>anyhow::bail!("Cancelled"),_=&mut deadline=>anyhow::bail!("CLI timed out")};Ok(())
     }.await;
@@ -726,6 +796,7 @@ where
         "CLI returned no answer. {}",
         parsed.error
     );
+    parsed.finish_answer();
     if !parsed.answer.is_empty() {
         emit_note(&parsed.answer, &mut emit);
     }
@@ -771,8 +842,42 @@ fn emit_note<F: FnMut(&str, &str, Value)>(text: &str, emit: &mut F) {
     );
 }
 
+/// Owns a spawned child's whole process tree: dropping it kills descendants
+/// too, not only the direct child (Windows job object / Unix process group).
+pub(crate) struct TreeGuard {
+    #[cfg(windows)]
+    _job: JobGuard,
+    #[cfg(unix)]
+    _group: ProcessGroup,
+}
+
+pub(crate) fn spawn_tree(command: &mut Command) -> Result<(tokio::process::Child, TreeGuard)> {
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    #[cfg(windows)]
+    let guard = {
+        let attached = child
+            .raw_handle()
+            .context("Process handle missing")
+            .and_then(JobGuard::assign);
+        match attached {
+            Ok(job) => TreeGuard { _job: job },
+            Err(error) => {
+                let _ = child.start_kill();
+                return Err(error);
+            }
+        }
+    };
+    #[cfg(unix)]
+    let guard = TreeGuard {
+        _group: ProcessGroup(child.id().context("Process ID missing")? as i32),
+    };
+    Ok((child, guard))
+}
+
 #[cfg(unix)]
-pub(crate) struct ProcessGroup(i32);
+struct ProcessGroup(i32);
 #[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -787,7 +892,7 @@ impl Drop for ProcessGroup {
 }
 
 #[cfg(windows)]
-pub(crate) struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl JobGuard {
     fn assign(process: std::os::windows::io::RawHandle) -> Result<Self> {
@@ -830,34 +935,26 @@ unsafe impl Send for JobGuard {}
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn output_lines_survive_interrupted_reads_and_stop_at_the_limit() {
-        let (mut writer, reader) = tokio::io::duplex(64);
-        let mut lines = Lines::new(reader);
-        writer.write_all("첫 ".as_bytes()).await.unwrap();
-        // A select! branch that loses drops the read after it consumed input.
-        let interrupted = tokio::time::timeout(Duration::from_millis(20), lines.next()).await;
-        assert!(interrupted.is_err());
-        writer.write_all("줄\r\n\nlast".as_bytes()).await.unwrap();
-        drop(writer);
-        assert_eq!(lines.next().await.unwrap().as_deref(), Some("첫 줄"));
-        assert_eq!(lines.next().await.unwrap().as_deref(), Some(""));
-        assert_eq!(lines.next().await.unwrap().as_deref(), Some("last"));
-        assert_eq!(lines.next().await.unwrap(), None);
-
-        // The writer never sends a newline and stays open.
-        let (mut writer, reader) = tokio::io::duplex(64);
-        let mut lines = Lines::new(reader);
-        lines.limit = 100;
-        let endless =
-            tokio::spawn(async move { while writer.write_all(&[b'x'; 64]).await.is_ok() {} });
-        let error = tokio::time::timeout(Duration::from_secs(5), lines.next())
-            .await
-            .expect("the limit applies before a newline arrives")
-            .unwrap_err();
-        assert!(error.to_string().contains("exceeded limit"));
-        assert!(lines.line.len() <= 100);
-        drop(lines);
-        endless.await.unwrap();
+    async fn bounded_lines_split_strip_and_reject_before_buffering() {
+        // A 1-byte buffer forces lines to arrive across many reads.
+        let input: &[u8] = b"one\r\ntwo\nlast";
+        let mut lines = BoundedLines::new(BufReader::with_capacity(1, input), 16);
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("one"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("two"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        let long = vec![b'x'; 64];
+        let mut lines = BoundedLines::new(BufReader::with_capacity(8, &long[..]), 16);
+        let error = lines.next_line().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(lines.line.len() < 16);
+        let exact: &[u8] = b"0123456789abcde\n0123456789abcdef\n";
+        let mut lines = BoundedLines::new(BufReader::new(exact), 16);
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("0123456789abcde")
+        );
+        assert!(lines.next_line().await.is_err());
     }
     #[test]
     fn claude_progress_uses_public_text_and_tool_start() {
@@ -954,31 +1051,34 @@ mod tests {
         assert!(args("codex", "", false, false).contains(&"read-only".into()));
     }
     #[test]
-    fn long_prompts_leave_the_command_line_and_keep_the_permission_flags() {
-        assert!(!exceeds_command_line(&"가".repeat(20_000)));
-        assert!(exceeds_command_line(&"x".repeat(130_000)));
-        #[cfg(windows)]
-        assert!(exceeds_command_line(&"\"".repeat(15_000)));
-
-        let long = "한글 \"quoted\"\n".repeat(5000);
-        let (grok, stdin) =
-            long_prompt_args("grok", &long, Some(Path::new("p.txt")), true, false).unwrap();
-        assert!(stdin.is_empty() && !grok.contains(&"--single".into()));
-        assert!(grok.contains(&"acceptEdits".into()));
-        assert_eq!(grok[grok.len() - 2..], ["--prompt-file", "p.txt"]);
-
-        let (agy, stdin) = long_prompt_args("agy", &long, None, false, true).unwrap();
-        assert!(agy.contains(&"--dangerously-skip-permissions".into()));
-        assert_eq!(
-            agy[agy.len() - 4..],
-            ["--input-format", "stream-json", "--print", ""]
-        );
-        assert_eq!(stdin.lines().count(), 1);
-        let sent: Value = serde_json::from_str(&stdin).unwrap();
-        assert_eq!(sent["message"]["content"], long);
-
-        let error = long_prompt_args("agent", &long, None, false, false).unwrap_err();
+    fn oversized_argv_prompts_use_a_file_or_fail_clearly() {
+        let small = launch_args("grok", "hello", false, false).unwrap();
+        assert!(small._file.is_none() && !small.stdin && small.args.last().unwrap() == "hello");
+        let large = "x".repeat(GROK_FILE_PROMPT + 1);
+        let Launch {
+            args: list,
+            _file: file,
+            ..
+        } = launch_args("grok", &large, false, false).unwrap();
+        let file = file.unwrap();
+        assert_eq!(list[list.len() - 2], "--prompt-file");
+        assert!(!list.iter().any(|a| a == "--single" || a == &large));
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), large);
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists());
+        let huge = "y".repeat(200_000);
+        let error = launch_args("agent", &huge, false, false).err().unwrap();
         assert!(error.to_string().contains("too long"));
+        for full in [false, true] {
+            let agy = launch_args("agy", &huge, false, full).unwrap();
+            assert!(agy.stdin && !agy.args.iter().any(|a| a == "--print" || a == &huge));
+            assert!(agy.args.contains(&"stream-json".to_string()));
+        }
+        let short = launch_args("agy", "hello", false, false).unwrap();
+        assert!(!short.stdin && short.args.ends_with(&["--print".into(), "hello".into()]));
+        let codex = launch_args("codex", &huge, false, false).unwrap();
+        assert!(codex.stdin && !codex.args.contains(&huge));
     }
     #[test]
     fn claude_cache_is_counted_once() {
@@ -1002,5 +1102,31 @@ mod tests {
             r#"{"type":"item.completed","item":{"type":"agent_message","text":"final"}}"#,
         );
         assert_eq!(p.answer, "final");
+    }
+    #[test]
+    fn streamed_answers_are_bounded_and_marked() {
+        let mut p = Parsed::default();
+        let line = "가".repeat(100_000); // 300 KB per line, multi-byte characters
+        for _ in 0..5 {
+            p.line("agent", &line);
+        }
+        assert!(p.truncated && p.answer.len() <= MAX_ANSWER);
+        assert!(p.preview.len() <= MAX_PREVIEW);
+        p.finish_answer();
+        assert!(p
+            .answer
+            .ends_with(&format!("exceeded {MAX_ANSWER} bytes.]")));
+        let mut g = Parsed::default();
+        for _ in 0..5 {
+            g.line(
+                "grok",
+                &serde_json::json!({"type":"text","data":line}).to_string(),
+            );
+        }
+        assert!(g.truncated && g.answer.len() <= MAX_ANSWER);
+        let mut small = Parsed::default();
+        small.line("agent", "short");
+        small.finish_answer();
+        assert_eq!(small.answer, "short\n");
     }
 }

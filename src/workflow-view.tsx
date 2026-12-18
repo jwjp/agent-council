@@ -1,5 +1,6 @@
 import type { Activity, Job, Settings } from "./types";
 import { workflowProgress } from "./workflow";
+import { agentIssue } from "./agent-outcome";
 import "./workflow.css";
 import { agentName } from "./types";
 
@@ -9,12 +10,14 @@ export function WorkflowProgress({
   settings,
   labels,
   t,
+  collapsePlan = false,
 }: {
   job: Job | null;
   events: Activity[];
   settings: Pick<Settings, "coder" | "reviewers">;
   labels?: Record<string, string>;
   t: (en: string, ko: string) => string;
+  collapsePlan?: boolean;
 }) {
   if (!job) return null;
   const flow = workflowProgress(job, events, settings);
@@ -143,12 +146,13 @@ export function WorkflowProgress({
         ))}
       </ol>
       {plan && (
-        <details className="delegation-plan" open>
+        <details className="delegation-plan" open={!collapsePlan && job.status !== "failed"}>
           <summary>{t("Delegation plan", "위임 계획")}</summary>
           <p>{plan.summary}</p>
           <ol>
             {plan.tasks.map((task, i) => {
-              const phase = events
+              const issue = agentIssue(events, job, task.agent, `delegate:${i + 1}`);
+              const observedPhase = events
                 .filter(
                   (e) =>
                     e.job === job.id &&
@@ -156,11 +160,16 @@ export function WorkflowProgress({
                     e.stage === `delegate:${i + 1}`,
                 )
                 .at(-1)?.text;
+              const phase = issue?.reason === "peer_failure" ? "Stopped" : observedPhase;
               const status =
                 phase === "Done"
                   ? t("Applied", "반영 완료")
                   : phase === "Failed"
                     ? t("Failed", "실패")
+                    : phase === "Blocked"
+                      ? t("Blocked", "진행 불가")
+                    : phase === "Stopped"
+                      ? t("Stopped", "중지됨")
                     : phase === "Awaiting merge"
                       ? t("Waiting to apply changes", "변경 반영 대기")
                     : phase === "Not applied"

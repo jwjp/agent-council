@@ -22,6 +22,7 @@ import { ReportContent } from "./report-content";
 import { compactActivity, snapshotActivity } from "./companion-state";
 import { WorkflowProgress } from "./workflow-view";
 import { workflowProgress } from "./workflow";
+import { agentIssue } from "./agent-outcome";
 import { agentName, agentMark, type Snapshot, type Activity } from "./types";
 import {
   windows as quotaWindows,
@@ -451,10 +452,16 @@ function CompanionApp() {
   useEffect(() => {
     document.documentElement.lang = ko ? "ko" : "en";
   }, [ko]);
+  const visibleIssue = snapshot && view !== "council" ? agentIssue(snapshot.activity, snapshot.job, view) : undefined;
+  const issueRef = useRef<HTMLElement>(null);
   useEffect(() => {
+    if (visibleIssue && follow.current) {
+      issueRef.current?.scrollIntoView({ block: "start", behavior: "auto" });
+      return;
+    }
     if (follow.current)
       bottom.current?.scrollIntoView({ block: "end", behavior: "smooth" });
-  }, [snapshot?.messages.length, view]);
+  }, [snapshot?.messages.length, view, visibleIssue?.event.id]);
   const save = (value: string) => {
     const model = draft.current;
     if (!model || model.text === value) return;
@@ -639,6 +646,9 @@ function CompanionApp() {
       )
       .at(-1);
   const statusText = (agent: string) => {
+    const issue = snapshot ? agentIssue(snapshot.activity, snapshot.job, agent) : undefined;
+    if (issue?.reason === "peer_failure" || issue?.reason === "cancelled") return t("Stopped", "중지됨");
+    if (issue?.reason === "blocked") return t("Blocked", "진행 불가");
     const a = latestByAgent(agent);
     if (!a) return t("Ready", "준비됨");
     if (a.kind === "error") return t("Needs attention", "확인 필요");
@@ -854,7 +864,7 @@ function CompanionApp() {
           <nav className="phone-tabs" aria-label="Agent results">
             <button
               className={view === "council" ? "active" : ""}
-              onClick={() => setView("council")}
+              onClick={() => { follow.current = true; setView("council"); }}
             >
               <FileText size={15} />
               {t("Council", "최종 보고")}
@@ -864,7 +874,7 @@ function CompanionApp() {
                 key={a}
                 className={view === a ? "active" : ""}
                 aria-label={agentName(a, snapshot?.agent_labels)}
-                onClick={() => setView(a)}
+                onClick={() => { follow.current = true; setView(a); }}
               >
                 <span>{agentMark(a)}</span>
                 {agentName(a, snapshot?.agent_labels)}
@@ -903,15 +913,7 @@ function CompanionApp() {
                 n.scrollHeight - n.scrollTop - n.clientHeight < 100;
             }}
           >
-            {!!snapshot?.earlier_messages && (
-              <p className="phone-earlier">
-                {t(
-                  "Earlier messages are available on the PC.",
-                  "이전 대화는 PC에서 볼 수 있습니다.",
-                )}
-              </p>
-            )}
-            {messages.length === 0 ? (
+            {messages.length === 0 && !visibleIssue ? (
               <div className="phone-empty">
                 <span>✧</span>
                 <h2>
@@ -928,7 +930,16 @@ function CompanionApp() {
                 </p>
               </div>
             ) : (
-              messages.map((m, i) => (
+              <>
+              {!!snapshot?.messages_omitted && (
+                <p className="phone-omitted">
+                  {t(
+                    `${snapshot.messages_omitted} earlier messages are kept on the PC but not shown.`,
+                    `이전 메시지 ${snapshot.messages_omitted}개는 PC에 저장되어 있지만 표시하지 않습니다.`,
+                  )}
+                </p>
+              )}
+              {messages.filter((m) => !(visibleIssue && m.stage === "error" && m.text === visibleIssue.event.text)).map((m, i) => (
                 <article
                   key={i}
                   className={`phone-message ${m.role === "You" ? "from-you" : ""}`}
@@ -944,7 +955,15 @@ function CompanionApp() {
                   </div>
                   <ReportContent message={m} render={markdown} label={t("Review details", "검수 근거")} />
                 </article>
-              ))
+              ))}
+              </>
+            )}
+            {visibleIssue && (
+              <article className="phone-message" role="status" ref={issueRef}>
+                <strong>{visibleIssue.reason === "peer_failure" ? t("Stopped after another task could not complete", "다른 작업의 중단으로 함께 멈췄습니다") : t("This agent needs attention", "에이전트 상태를 확인해 주세요")}</strong>
+                <p>{visibleIssue.reason === "peer_failure" ? t(`Task ${visibleIssue.causeTask || ""} could not complete; this worker's changes were not applied.`, `위임 작업 ${visibleIssue.causeTask || ""}이 완료되지 않아 중단됐고, 이 작업자의 변경은 반영되지 않았습니다.`) : ""}</p>
+                {markdown(visibleIssue.event.text)}
+              </article>
             )}
             {running && view === "council" && (
               <div className="phone-working">
@@ -986,6 +1005,7 @@ function CompanionApp() {
               settings={snapshot.settings}
               labels={snapshot.agent_labels}
               t={t}
+              collapsePlan={!!visibleIssue}
             />
           )}
           <section className="phone-activity">
@@ -1069,15 +1089,24 @@ function CompanionApp() {
                   save(e.currentTarget.value);
                 }}
                 onKeyDown={(e) => {
+                  if (e.key === "Enter" && e.altKey && !composing.current && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+                    e.preventDefault();
+                    const target = e.currentTarget;
+                    target.setRangeText("\n", target.selectionStart, target.selectionEnd, "end");
+                    save(target.value);
+                    setMention(null);
+                    return;
+                  }
                   if (mention && !composing.current && !e.nativeEvent.isComposing) {
                     if (e.key === "Escape") { e.preventDefault(); setMention(null); return; }
                     if (e.key === "ArrowDown" && mentionFiles.length) { e.preventDefault(); setMentionIndex((value) => (value + 1) % mentionFiles.length); return; }
                     if (e.key === "ArrowUp" && mentionFiles.length) { e.preventDefault(); setMentionIndex((value) => (value - 1 + mentionFiles.length) % mentionFiles.length); return; }
-                    if (e.key === "Enter" && !e.shiftKey && mentionFiles.length) { e.preventDefault(); chooseMention(mentionFiles[mentionIndex]); return; }
+                    if (e.key === "Enter" && !e.shiftKey && !e.altKey && mentionFiles.length) { e.preventDefault(); chooseMention(mentionFiles[mentionIndex]); return; }
                   }
                   if (
                     e.key === "Enter" &&
                     !e.shiftKey &&
+                    !e.altKey &&
                     !composing.current &&
                     !e.nativeEvent.isComposing &&
                     e.nativeEvent.keyCode !== 229

@@ -379,10 +379,8 @@ async fn probe(
         command.args(["auth", "status"]);
     }
     hidden(&mut command);
-    crate::process::own_group(&mut command);
     timeout(Duration::from_secs(4), async {
-        let mut child = command.spawn()?;
-        let _guard = crate::process::guard_tree(&child)?;
+        let (mut child, _guard) = crate::process::spawn_tree(&mut command)?;
         let (bytes, stderr) = tokio::try_join!(
             read_status(child.stdout.take()),
             read_status(child.stderr.take())
