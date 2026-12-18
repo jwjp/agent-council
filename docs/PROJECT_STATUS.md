@@ -1,6 +1,6 @@
 # Shared project status and handoff
 
-Last updated: 2026-12-17. Read with [AGENTS.md](../AGENTS.md); verify time-sensitive claims against source and live services. Replace stale current-state information instead of accumulating a second conversation transcript.
+Last updated: 2026-12-18. Read with [AGENTS.md](../AGENTS.md); verify time-sensitive claims against source and live services. Replace stale current-state information instead of accumulating a second conversation transcript.
 
 ## Current product
 
@@ -43,13 +43,18 @@ Last updated: 2026-12-17. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 
 ## Recent tasks — keep the latest five
 
+### 2026-12-18 - Windows Store candidate 3.2.4.0
+
+- Updated desktop versions and locks to 3.2.0-beta.7, runtime 27. PR #10 at aa4ed7b passed Windows, macOS, Android emulator and iOS simulator checks after retrying iOS OCR compilation. Inspected both pairing screens. Physical phone verification is separate by owner decision.
+- Verify candidate CI, embedded release GUI and upgrade from beta.6 before merging and submitting the x64 package. No Store publication claimed.
+
 ### 2026-12-17 — Independent panes on latest main and local Store update check
 
 - Both hosted desktop platforms passed draft retention at b216384 and macOS completed WebKit. Windows Edge still compared an unexpanded temporary path. Shared the canonical copy check between runtime and pane fixtures and confirmed local Edge passed.
 
 - PR #10 follow-up. Windows and macOS CI both read an older draft after project deletion. Resolve the closest existing parent before rebuilding the missing path and cover symlinked parents on Unix. Runtime tests now validate canonical temporary directories and UUID names across platforms. Local Windows workspace tests (60), standalone debug build and its runtime fixture suite passed. Android dependency retrieval hit Maven HTTP 429 and was retried. Check hosted results on the PR.
 
-- Merged the independent-pane/shared-work source into a branch based on `main` at `6a00cc7`. Current source keeps the `3.2.0-beta.6` app version until a release is prepared and uses runtime revision 27. Proposal outcomes now list each agent's changed files, exact final-content matches, main rewrites, omissions and differing same-file proposals. Restored the account-check process-tree guard and the schema/backup-before-pruning behavior from latest main; project switching retains stale-response protection. Vite lockfile moved from 8.3.6 to 8.4.4.
+- Merged the independent-pane/shared-work source into a branch based on `main` at `6a00cc7`. At integration the source kept the `3.2.0-beta.6` app version until a release is prepared and uses runtime revision 27. Proposal outcomes now list each agent's changed files, exact final-content matches, main rewrites, omissions and differing same-file proposals. Restored the account-check process-tree guard and the schema/backup-before-pruning behavior from latest main; project switching retains stale-response protection. Vite lockfile moved from 8.3.6 to 8.4.4.
 - Mobile pane tab switching retains a deliberately scrolled-up reading position. The companion UI fixture uses an isolated Vite port with explicit loopback-only CORS instead of requiring the user's port 1420 to be free.
 - Checks: 40 frontend tests, frontend build, 60 Rust workspace tests, runtime and companion API fixture suites, desktop Edge pane UI, 20 companion Edge UI checks, host dependency boundary, Rust formatting, `git diff --check`, and `npm audit` with zero vulnerabilities. The final Rust run initially found two delegation tests using the checkout as their project root; a checkout under `.codex/worktrees` is correctly private under the path rules. The tests now use isolated temporary project roots and the full workspace passes. These are fixtures/browser checks, not a real-provider or installed Store update validation.
 - Store on this PC: installed package 3.2.1.0/embedded beta.4, zero running jobs. A SQLite online backup passed integrity check. `winget upgrade` after source refresh and Microsoft Store's update check offered no Agent Council update. No package was replaced. Next: establish why this Store installation/account is not offered 3.2.3.0, then update through Store and compare package version, conversations, drafts and pairing.
@@ -78,9 +83,3 @@ Last updated: 2026-12-17. Read with [AGENTS.md](../AGENTS.md); verify time-sensi
 - GitHub Actions are pinned to commits with monthly Dependabot updates, and workflows have read-only permissions by default.
 - Passed locally on Windows: 29 frontend and 50 Rust tests, the frontend build, formatting, the host boundary check, and the runtime (desktop and headless host) and companion API suites. The two Edge UI suites did not run locally because port 1420 was in use by another program; CI runs them on Windows.
 - Not changed: update authenticity (S5) needs the signing decision in [BUILD_AND_SIGNING.md](BUILD_AND_SIGNING.md). These fixes ship in beta.6 and Store 3.2.3.0.
-
-### 2026-12-03 — beta.5 GitHub and Store publication
-
-- Isolated the existing work in a separate release worktree and committed source `c92b332fa37da64d79e8e494086fc51ff5624423`; tagged and published [v3.2.0-beta.5](https://github.com/jwjp/agent-council/releases/tag/v3.2.0-beta.5) as a prerelease. The portable ZIP and EXE were downloaded back from GitHub and matched local SHA-256 values `12402ce99054cf1adef530c32f696d8feb1a55f9bcb3ee436926908009b5cdf8` and `beffb5043dfd4102d4f63792cd063e2d80a33f189b27c7353e6bf3f76532bd15`. The EXE is unsigned.
-- Exact source [Windows/macOS checks](https://github.com/jwjp/agent-council/actions/runs/46860782802) and [MSIX compatibility trial](https://github.com/jwjp/agent-council/actions/runs/46860782735) passed; the latter passed twice. Locally, 28 frontend and 48 Rust tests, builds, runtime/companion fixtures, 37 desktop and 20 phone Edge UI checks, host boundary, formatting, optimized EXE runtime/companion, no-Vite GUI bootstrap and beta.4-to-beta.5 upgrade checks passed. These are fixture/browser checks, not a physical-phone or all-provider live sweep.
-- Built unsigned Store candidate `AgentCouncil-Store-3.2.2.0-x64.msix` (SHA-256 `6f89eaf9914089a18005255a92d0282ec3da737899ec1e58d96186ad94e6e6ed`); unpacked manifest identity/version and embedded EXE hash match the GitHub build. After the owner enabled Chrome's file-URL setting, Partner Center validated and accepted Submission 3. The owner's screenshot and a fresh Partner Center read show “Your product is now updated,” latest product available, and Submission 3 as live Store presence; its package details list only `3.2.2.0` x64. No consumer acquisition, Store-signed payload hash or post-update state check was run. Next: verify acquisition and the installed package version on a separate Store account/device when available.
