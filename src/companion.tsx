@@ -1092,10 +1092,9 @@ function CompanionApp() {
                   if (e.key === "Enter" && e.altKey && !composing.current && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
                     e.preventDefault();
                     const target = e.currentTarget;
-                    const start = target.selectionStart, end = target.selectionEnd;
-                    save(target.value.slice(0, start) + "\n" + target.value.slice(end));
+                    target.setRangeText("\n", target.selectionStart, target.selectionEnd, "end");
+                    save(target.value);
                     setMention(null);
-                    requestAnimationFrame(() => target.setSelectionRange(start + 1, start + 1));
                     return;
                   }
                   if (mention && !composing.current && !e.nativeEvent.isComposing) {

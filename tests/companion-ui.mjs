@@ -290,6 +290,7 @@ try {
   await input.evaluate((el) => el.setSelectionRange(5, 6));
   await input.press("Alt+Enter");
   await expect(input).toHaveValue("first\nsecond");
+  assert.deepEqual(await input.evaluate(el => [el.selectionStart, el.selectionEnd]), [6, 6]);
   await input.fill("한글 초안 보관\n");
   await input.evaluate((el) =>
     el.dispatchEvent(
